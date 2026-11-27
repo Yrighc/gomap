@@ -26,19 +26,14 @@ var (
 	builtinMetadataSpecsErr  error
 )
 
-var legacyProtocolSpecs = []ProtocolSpec{}
-
 func LookupProtocolSpec(service string, port int) (ProtocolSpec, bool) {
 	rawToken := rawProtocolToken(service)
 	token := normalizeProtocolToken(service)
 	spec, ok, err := lookupMetadataProtocolSpec(rawToken, token, port)
-	if ok {
-		return spec, true
-	}
 	if err != nil {
 		panic(fmt.Errorf("load secprobe metadata: %w", err))
 	}
-	return lookupLegacyProtocolSpec(rawToken, token, port)
+	return spec, ok
 }
 
 func lookupMetadataProtocolSpec(rawToken, token string, port int) (ProtocolSpec, bool, error) {
@@ -88,68 +83,6 @@ func lookupMetadataProtocolSpec(rawToken, token string, port int) (ProtocolSpec,
 	return ProtocolSpec{}, false, nil
 }
 
-func lookupLegacyProtocolSpec(rawToken, token string, port int) (ProtocolSpec, bool) {
-	if rawToken != "" {
-		for _, spec := range legacyProtocolSpecs {
-			matched := spec.Name == rawToken
-			if !matched {
-				for _, alias := range spec.Aliases {
-					if alias == rawToken {
-						matched = true
-						break
-					}
-				}
-			}
-			if !matched {
-				continue
-			}
-			if !tokenSupportsPort(rawToken, port) {
-				return ProtocolSpec{}, false
-			}
-			if port != 0 && requiresStrictPortMatch(spec.Name) && !specSupportsPort(spec, port) {
-				return ProtocolSpec{}, false
-			}
-			return cloneProtocolSpec(spec), true
-		}
-	}
-
-	if token != "" {
-		for _, spec := range legacyProtocolSpecs {
-			matched := spec.Name == token
-			if !matched {
-				for _, alias := range spec.Aliases {
-					if alias == token {
-						matched = true
-						break
-					}
-				}
-			}
-			if !matched {
-				continue
-			}
-			if rawToken != "" && !tokenSupportsPort(rawToken, port) {
-				return ProtocolSpec{}, false
-			}
-			if port != 0 && requiresStrictPortMatch(spec.Name) && !specSupportsPort(spec, port) {
-				return ProtocolSpec{}, false
-			}
-			return cloneProtocolSpec(spec), true
-		}
-	}
-
-	if port != 0 {
-		for _, spec := range legacyProtocolSpecs {
-			for _, candidatePort := range spec.Ports {
-				if candidatePort == port {
-					return cloneProtocolSpec(spec), true
-				}
-			}
-		}
-	}
-
-	return ProtocolSpec{}, false
-}
-
 func ProtocolSupportsKind(service string, kind ProbeKind) bool {
 	spec, ok := LookupProtocolSpec(service, 0)
 	if !ok {
@@ -174,14 +107,6 @@ func normalizeProtocolToken(service string) string {
 	return service
 }
 
-func cloneProtocolSpec(spec ProtocolSpec) ProtocolSpec {
-	spec.Aliases = append([]string(nil), spec.Aliases...)
-	spec.Ports = append([]int(nil), spec.Ports...)
-	spec.DefaultUsers = append([]string(nil), spec.DefaultUsers...)
-	spec.ProbeKinds = append([]ProbeKind(nil), spec.ProbeKinds...)
-	return spec
-}
-
 func requiresStrictPortMatch(name string) bool {
 	return name == "oracle" || name == "snmp"
 }
@@ -199,11 +124,9 @@ func tokenSupportsPort(token string, port int) bool {
 	if port == 0 {
 		return true
 	}
-
 	if required, ok := secureAliasPort(token); ok {
 		return port == required
 	}
-
 	return true
 }
 
@@ -238,26 +161,6 @@ func fromMetadataSpec(spec metadata.Spec) ProtocolSpec {
 		ProbeKinds:         probeKinds,
 		SupportsEnrichment: spec.Capabilities.Enrichment,
 	}
-}
-
-func uniqueNonEmptyStrings(values []string) []string {
-	out := make([]string, 0, len(values))
-	seen := make(map[string]struct{}, len(values))
-	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value == "" {
-			continue
-		}
-		if _, ok := seen[value]; ok {
-			continue
-		}
-		seen[value] = struct{}{}
-		out = append(out, value)
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
 }
 
 func containsString(values []string, target string) bool {

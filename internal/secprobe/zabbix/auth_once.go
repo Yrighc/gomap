@@ -6,11 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/yrighc/gomap/internal/secprobe/httpauth"
+	"github.com/yrighc/gomap/internal/secprobe/netutil"
 	registrybridge "github.com/yrighc/gomap/pkg/secprobe/registry"
 	"github.com/yrighc/gomap/pkg/secprobe/result"
 	"github.com/yrighc/gomap/pkg/secprobe/strategy"
@@ -140,11 +140,7 @@ func classifyZabbixFailure(err error) result.ErrorCode {
 }
 
 func targetAddress(target strategy.Target) string {
-	host := target.IP
-	if strings.TrimSpace(host) == "" {
-		host = target.Host
-	}
-	return host + ":" + strconv.Itoa(target.Port)
+	return netutil.TargetAddr(target)
 }
 
 func zabbixScheme(target strategy.Target) string {

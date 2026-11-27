@@ -1,5 +1,7 @@
 package strategy
 
+import "time"
+
 type Capability string
 
 const (
@@ -13,6 +15,8 @@ const (
 	CredentialSourceBuiltin CredentialSource = "builtin"
 	CredentialSourceInline  CredentialSource = "inline"
 )
+
+const ConcurrencyScopePerTarget = "per_target"
 
 type Plan struct {
 	Target       Target
@@ -47,7 +51,7 @@ type ExecutionPolicy struct {
 	StopOnFirstSuccess bool
 	ConcurrencyScope   string
 	ConcurrencyValue   int
-	TimeoutSeconds     int
+	Timeout            time.Duration
 }
 
 type ResultPolicy struct {

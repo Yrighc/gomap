@@ -6,282 +6,79 @@ import (
 	"testing"
 
 	"github.com/yrighc/gomap/internal/secprobe/core"
+	registrybridge "github.com/yrighc/gomap/pkg/secprobe/registry"
+	"github.com/yrighc/gomap/pkg/secprobe/result"
+	"github.com/yrighc/gomap/pkg/secprobe/strategy"
 )
 
-func TestEnrichResultRoutesRedisToRedisEnricher(t *testing.T) {
-	redisCalls := 0
-	mongodbCalls := 0
-	postgresqlCalls := 0
-	mysqlCalls := 0
-	elasticsearchCalls := 0
-	restore := stubEnrichmentRouters(
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			redisCalls++
-			result.Enrichment = map[string]any{"source": "redis"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			mongodbCalls++
-			result.Enrichment = map[string]any{"source": "mongodb"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			postgresqlCalls++
-			result.Enrichment = map[string]any{"source": "postgresql"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			mysqlCalls++
-			result.Enrichment = map[string]any{"source": "mysql"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			elasticsearchCalls++
-			result.Enrichment = map[string]any{"source": "elasticsearch"}
-			return result
-		},
-	)
-	defer restore()
+func TestEnrichResultRoutesToSpecificEnricher(t *testing.T) {
+	services := []string{"redis", "mongodb", "postgresql", "mysql", "elasticsearch"}
+	for _, svc := range services {
+		t.Run(svc, func(t *testing.T) {
+			called := map[string]int{}
+			restore := stubEnrichmentRouters(
+				func(_ context.Context, r core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
+					called["redis"]++
+					r.Enrichment = map[string]any{"source": "redis"}
+					return r
+				},
+				func(_ context.Context, r core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
+					called["mongodb"]++
+					r.Enrichment = map[string]any{"source": "mongodb"}
+					return r
+				},
+				func(_ context.Context, r core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
+					called["postgresql"]++
+					r.Enrichment = map[string]any{"source": "postgresql"}
+					return r
+				},
+				func(_ context.Context, r core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
+					called["mysql"]++
+					r.Enrichment = map[string]any{"source": "mysql"}
+					return r
+				},
+				func(_ context.Context, r core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
+					called["elasticsearch"]++
+					r.Enrichment = map[string]any{"source": "elasticsearch"}
+					return r
+				},
+			)
+			defer restore()
 
-	got := enrichResult(context.Background(), core.SecurityResult{
-		Service: "redis",
-	}, CredentialProbeOptions{})
-
-	if redisCalls != 1 {
-		t.Fatalf("expected redis enricher to be called once, got %d", redisCalls)
-	}
-	if mongodbCalls != 0 {
-		t.Fatalf("expected mongodb enricher to stay idle, got %d", mongodbCalls)
-	}
-	if postgresqlCalls != 0 || mysqlCalls != 0 || elasticsearchCalls != 0 {
-		t.Fatalf("expected only redis enricher to run, got postgresql=%d mysql=%d elasticsearch=%d", postgresqlCalls, mysqlCalls, elasticsearchCalls)
-	}
-	if !reflect.DeepEqual(got.Enrichment, map[string]any{"source": "redis"}) {
-		t.Fatalf("expected redis enrichment payload, got %+v", got)
+			got := enrichResult(context.Background(), core.SecurityResult{Service: svc}, CredentialProbeOptions{})
+			if called[svc] != 1 {
+				t.Fatalf("expected %s enricher called once, got %v", svc, called)
+			}
+			for _, other := range services {
+				if other != svc && called[other] != 0 {
+					t.Fatalf("expected %s enricher idle, got %v", other, called)
+				}
+			}
+			if !reflect.DeepEqual(got.Enrichment, map[string]any{"source": svc}) {
+				t.Fatalf("unexpected enrichment: %+v", got)
+			}
+		})
 	}
 }
 
-func TestEnrichResultRoutesMongoDBToMongoDBEnricher(t *testing.T) {
-	redisCalls := 0
-	mongodbCalls := 0
-	postgresqlCalls := 0
-	mysqlCalls := 0
-	elasticsearchCalls := 0
-	restore := stubEnrichmentRouters(
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			redisCalls++
-			result.Enrichment = map[string]any{"source": "redis"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			mongodbCalls++
-			result.Enrichment = map[string]any{"source": "mongodb"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			postgresqlCalls++
-			result.Enrichment = map[string]any{"source": "postgresql"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			mysqlCalls++
-			result.Enrichment = map[string]any{"source": "mysql"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			elasticsearchCalls++
-			result.Enrichment = map[string]any{"source": "elasticsearch"}
-			return result
-		},
-	)
-	defer restore()
-
-	got := enrichResult(context.Background(), core.SecurityResult{
-		Service: "mongodb",
-	}, CredentialProbeOptions{})
-
-	if mongodbCalls != 1 {
-		t.Fatalf("expected mongodb enricher to be called once, got %d", mongodbCalls)
-	}
-	if redisCalls != 0 {
-		t.Fatalf("expected redis enricher to stay idle, got %d", redisCalls)
-	}
-	if postgresqlCalls != 0 || mysqlCalls != 0 || elasticsearchCalls != 0 {
-		t.Fatalf("expected only mongodb enricher to run, got postgresql=%d mysql=%d elasticsearch=%d", postgresqlCalls, mysqlCalls, elasticsearchCalls)
-	}
-	if !reflect.DeepEqual(got.Enrichment, map[string]any{"source": "mongodb"}) {
-		t.Fatalf("expected mongodb enrichment payload, got %+v", got)
-	}
-}
-
-func TestEnrichResultRoutesPostgreSQLToPostgreSQLEnricher(t *testing.T) {
-	redisCalls := 0
-	mongodbCalls := 0
-	postgresqlCalls := 0
-	mysqlCalls := 0
-	elasticsearchCalls := 0
-	restore := stubEnrichmentRouters(
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			redisCalls++
-			result.Enrichment = map[string]any{"source": "redis"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			mongodbCalls++
-			result.Enrichment = map[string]any{"source": "mongodb"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			postgresqlCalls++
-			result.Enrichment = map[string]any{"source": "postgresql"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			mysqlCalls++
-			result.Enrichment = map[string]any{"source": "mysql"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			elasticsearchCalls++
-			result.Enrichment = map[string]any{"source": "elasticsearch"}
-			return result
-		},
-	)
-	defer restore()
-
-	got := enrichResult(context.Background(), core.SecurityResult{
-		Service: "postgresql",
-	}, CredentialProbeOptions{})
-
-	if postgresqlCalls != 1 {
-		t.Fatalf("expected postgresql enricher to be called once, got %d", postgresqlCalls)
-	}
-	if redisCalls != 0 || mongodbCalls != 0 || mysqlCalls != 0 || elasticsearchCalls != 0 {
-		t.Fatalf("expected other enrichers to stay idle, got redis=%d mongodb=%d mysql=%d elasticsearch=%d", redisCalls, mongodbCalls, mysqlCalls, elasticsearchCalls)
-	}
-	if !reflect.DeepEqual(got.Enrichment, map[string]any{"source": "postgresql"}) {
-		t.Fatalf("expected postgresql enrichment payload, got %+v", got)
-	}
-}
-
-func TestEnrichResultRoutesMySQLToMySQLEnricher(t *testing.T) {
-	redisCalls := 0
-	mongodbCalls := 0
-	postgresqlCalls := 0
-	mysqlCalls := 0
-	elasticsearchCalls := 0
-	restore := stubEnrichmentRouters(
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			redisCalls++
-			result.Enrichment = map[string]any{"source": "redis"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			mongodbCalls++
-			result.Enrichment = map[string]any{"source": "mongodb"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			postgresqlCalls++
-			result.Enrichment = map[string]any{"source": "postgresql"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			mysqlCalls++
-			result.Enrichment = map[string]any{"source": "mysql"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			elasticsearchCalls++
-			result.Enrichment = map[string]any{"source": "elasticsearch"}
-			return result
-		},
-	)
-	defer restore()
-
-	got := enrichResult(context.Background(), core.SecurityResult{
-		Service: "mysql",
-	}, CredentialProbeOptions{})
-
-	if mysqlCalls != 1 {
-		t.Fatalf("expected mysql enricher to be called once, got %d", mysqlCalls)
-	}
-	if redisCalls != 0 || mongodbCalls != 0 || postgresqlCalls != 0 || elasticsearchCalls != 0 {
-		t.Fatalf("expected other enrichers to stay idle, got redis=%d mongodb=%d postgresql=%d elasticsearch=%d", redisCalls, mongodbCalls, postgresqlCalls, elasticsearchCalls)
-	}
-	if !reflect.DeepEqual(got.Enrichment, map[string]any{"source": "mysql"}) {
-		t.Fatalf("expected mysql enrichment payload, got %+v", got)
-	}
-}
-
-func TestEnrichResultRoutesElasticsearchToElasticsearchEnricher(t *testing.T) {
-	redisCalls := 0
-	mongodbCalls := 0
-	postgresqlCalls := 0
-	mysqlCalls := 0
-	elasticsearchCalls := 0
-	restore := stubEnrichmentRouters(
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			redisCalls++
-			result.Enrichment = map[string]any{"source": "redis"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			mongodbCalls++
-			result.Enrichment = map[string]any{"source": "mongodb"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			postgresqlCalls++
-			result.Enrichment = map[string]any{"source": "postgresql"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			mysqlCalls++
-			result.Enrichment = map[string]any{"source": "mysql"}
-			return result
-		},
-		func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-			elasticsearchCalls++
-			result.Enrichment = map[string]any{"source": "elasticsearch"}
-			return result
-		},
-	)
-	defer restore()
-
-	got := enrichResult(context.Background(), core.SecurityResult{
-		Service: "elasticsearch",
-	}, CredentialProbeOptions{})
-
-	if elasticsearchCalls != 1 {
-		t.Fatalf("expected elasticsearch enricher to be called once, got %d", elasticsearchCalls)
-	}
-	if redisCalls != 0 || mongodbCalls != 0 || postgresqlCalls != 0 || mysqlCalls != 0 {
-		t.Fatalf("expected other enrichers to stay idle, got redis=%d mongodb=%d postgresql=%d mysql=%d", redisCalls, mongodbCalls, postgresqlCalls, mysqlCalls)
-	}
-	if !reflect.DeepEqual(got.Enrichment, map[string]any{"source": "elasticsearch"}) {
-		t.Fatalf("expected elasticsearch enrichment payload, got %+v", got)
-	}
-}
-
-func TestRunWithRegistryAddsPostgreSQLEnrichmentWhenEnabled(t *testing.T) {
+func TestRunWithRegistryAddsEnrichmentWhenEnabledAndPreservesStatus(t *testing.T) {
 	registry := NewRegistry()
-	registry.Register(&stubKindedProber{
-		name:    "postgresql-credential",
-		kind:    ProbeKindCredential,
-		service: "postgresql",
-		result: SecurityResult{
-			Service:     "postgresql",
-			ProbeKind:   ProbeKindCredential,
-			FindingType: FindingTypeCredentialValid,
+	registry.RegisterAtomicCredential("postgresql", stubAtomicAuthenticator(func(context.Context, strategy.Target, strategy.Credential) registrybridge.Attempt {
+		return registrybridge.Attempt{Result: result.Attempt{
 			Success:     true,
+			Username:    "postgres",
+			Password:    "postgres",
 			Evidence:    "PostgreSQL authentication succeeded",
-		},
-	})
+			FindingType: result.FindingTypeCredentialValid,
+		}}
+	}))
 
-	restore := stubEnrichmentRunner(func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-		result.Enrichment = map[string]any{"payload": "SELECT version();\n\nPostgreSQL 16.2"}
-		return result
+	restore := stubEnrichmentRunner(func(_ context.Context, r core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
+		// 即使内部尝试篡改 Status/Success，applyEnrichment 也只应用 Enrichment 负载，不覆盖执行状态。
+		r.Status = StatusInterrupted
+		r.ErrorCode = ErrorCodeConnection
+		r.Enrichment = map[string]any{"payload": "SELECT version();\n\nPostgreSQL 16.2"}
+		return r
 	})
 	defer restore()
 
@@ -292,200 +89,99 @@ func TestRunWithRegistryAddsPostgreSQLEnrichmentWhenEnabled(t *testing.T) {
 		Service:    "postgresql",
 	}}, CredentialProbeOptions{
 		EnableEnrichment: true,
-	})
-
-	if got.Results[0].Enrichment == nil {
-		t.Fatalf("expected enrichment payload, got %+v", got.Results[0])
-	}
-	if !reflect.DeepEqual(got.Results[0].Enrichment, map[string]any{"payload": "SELECT version();\n\nPostgreSQL 16.2"}) {
-		t.Fatalf("expected postgresql enrichment payload, got %+v", got.Results[0])
-	}
-}
-
-func TestRunWithRegistryAddsRedisEnrichmentWhenEnabled(t *testing.T) {
-	registry := NewRegistry()
-	registry.Register(&stubKindedProber{
-		name:    "redis-unauth",
-		kind:    ProbeKindUnauthorized,
-		service: "redis",
-		result: SecurityResult{
-			Service:     "redis",
-			ProbeKind:   ProbeKindUnauthorized,
-			FindingType: FindingTypeUnauthorizedAccess,
-			Success:     true,
-			Evidence:    "INFO returned redis_version",
-		},
-	})
-
-	restore := stubEnrichmentRunner(func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-		result.Enrichment = map[string]any{"info_excerpt": "# Server\r\nredis_version:7.4.2"}
-		return result
-	})
-	defer restore()
-
-	got := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       6379,
-		Service:    "redis",
-	}}, CredentialProbeOptions{
-		EnableUnauthorized: true,
-		EnableEnrichment:   true,
-	})
-
-	if got.Results[0].Enrichment == nil {
-		t.Fatalf("expected enrichment payload, got %+v", got.Results[0])
-	}
-}
-
-func TestRunWithRegistrySkipsEnrichmentWhenDisabled(t *testing.T) {
-	registry := NewRegistry()
-	registry.Register(&stubKindedProber{
-		name:    "redis-unauth",
-		kind:    ProbeKindUnauthorized,
-		service: "redis",
-		result: SecurityResult{
-			Service:     "redis",
-			ProbeKind:   ProbeKindUnauthorized,
-			FindingType: FindingTypeUnauthorizedAccess,
-			Success:     true,
-		},
-	})
-
-	calls := 0
-	restore := stubEnrichmentRunner(func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-		calls++
-		result.Enrichment = map[string]any{"info_excerpt": "should not run"}
-		return result
-	})
-	defer restore()
-
-	got := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       6379,
-		Service:    "redis",
-	}}, CredentialProbeOptions{
-		EnableUnauthorized: true,
-	})
-
-	if calls != 0 {
-		t.Fatalf("expected enrichment runner to stay idle when disabled, got %d calls", calls)
-	}
-	if got.Results[0].Enrichment != nil {
-		t.Fatalf("expected no enrichment payload when disabled, got %+v", got.Results[0])
-	}
-}
-
-func TestRunWithRegistrySkipsEnrichmentForFailedResult(t *testing.T) {
-	registry := NewRegistry()
-	registry.Register(&stubKindedProber{
-		name:    "redis-unauth",
-		kind:    ProbeKindUnauthorized,
-		service: "redis",
-		result: SecurityResult{
-			Service:     "redis",
-			ProbeKind:   ProbeKindUnauthorized,
-			FindingType: FindingTypeUnauthorizedAccess,
-			Error:       "dial failed",
-		},
-	})
-
-	calls := 0
-	restore := stubEnrichmentRunner(func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-		calls++
-		result.Enrichment = map[string]any{"info_excerpt": "should not run"}
-		return result
-	})
-	defer restore()
-
-	got := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       6379,
-		Service:    "redis",
-	}}, CredentialProbeOptions{
-		EnableUnauthorized: true,
-		EnableEnrichment:   true,
-	})
-
-	if calls != 0 {
-		t.Fatalf("expected enrichment runner to skip failed result, got %d calls", calls)
-	}
-	if got.Results[0].Enrichment != nil {
-		t.Fatalf("expected failed result to stay unenriched, got %+v", got.Results[0])
-	}
-}
-
-func TestRunWithRegistryKeepsFindingSemanticsWhenEnrichmentReturnsError(t *testing.T) {
-	registry := NewRegistry()
-	registry.Register(&stubKindedProber{
-		name:    "redis-unauth",
-		kind:    ProbeKindUnauthorized,
-		service: "redis",
-		result: SecurityResult{
-			Service:     "redis",
-			ProbeKind:   ProbeKindUnauthorized,
-			FindingType: FindingTypeUnauthorizedAccess,
-			Success:     true,
-			Evidence:    "INFO returned redis_version",
-		},
-	})
-
-	restore := stubEnrichmentRunner(func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-		result.Enrichment = map[string]any{"error": "enrichment failed"}
-		return result
-	})
-	defer restore()
-
-	got := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       6379,
-		Service:    "redis",
-	}}, CredentialProbeOptions{
-		EnableUnauthorized: true,
-		EnableEnrichment:   true,
+		StopOnSuccess:    true,
+		Credentials:      []Credential{{Username: "postgres", Password: "postgres"}},
 	})
 
 	item := got.Results[0]
-	if !item.Success {
-		t.Fatalf("expected finding success to remain true, got %+v", item)
+	if item.Status != StatusMatched || item.ErrorCode != "" || !item.Success {
+		t.Fatalf("enrichment must not overwrite execution status, got %+v", item)
 	}
-	if item.ProbeKind != ProbeKindUnauthorized {
-		t.Fatalf("expected probe kind to remain unauthorized, got %+v", item)
-	}
-	if item.FindingType != FindingTypeUnauthorizedAccess {
-		t.Fatalf("expected finding type to remain unauthorized-access, got %+v", item)
-	}
-	if !reflect.DeepEqual(item.Enrichment, map[string]any{"error": "enrichment failed"}) {
-		t.Fatalf("expected non-fatal enrichment error payload, got %+v", item)
+	if !reflect.DeepEqual(item.Enrichment, map[string]any{"payload": "SELECT version();\n\nPostgreSQL 16.2"}) {
+		t.Fatalf("expected postgresql enrichment payload, got %+v", item)
 	}
 }
 
-func TestApplyEnrichmentReturnsCopy(t *testing.T) {
+func TestRunWithRegistrySkipsEnrichmentWhenDisabledFailedOrCanceled(t *testing.T) {
+	registry := NewRegistry()
+	registry.RegisterAtomicUnauthorized("redis", stubAtomicUnauthorizedChecker(func(context.Context, strategy.Target) registrybridge.Attempt {
+		return registrybridge.Attempt{Result: result.Attempt{
+			Success:     true,
+			Evidence:    "INFO returned redis_version",
+			FindingType: result.FindingTypeUnauthorizedAccess,
+		}}
+	}))
+
+	calls := 0
+	restore := stubEnrichmentRunner(func(_ context.Context, r core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
+		calls++
+		r.Enrichment = map[string]any{"info_excerpt": "should not run"}
+		return r
+	})
+	defer restore()
+
+	// 1. EnableEnrichment=false 时跳过
+	disabled := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
+		Target: "demo", ResolvedIP: "127.0.0.1", Port: 6379, Service: "redis",
+	}}, CredentialProbeOptions{EnableUnauthorized: true})
+	if calls != 0 || disabled.Results[0].Enrichment != nil {
+		t.Fatalf("expected no enrichment when disabled, calls=%d got=%+v", calls, disabled.Results[0])
+	}
+
+	// 2. 探测失败时不补采
+	failReg := NewRegistry()
+	failReg.RegisterAtomicUnauthorized("redis", stubAtomicUnauthorizedChecker(func(context.Context, strategy.Target) registrybridge.Attempt {
+		return registrybridge.Attempt{Result: result.Attempt{
+			Error:     "dial failed",
+			ErrorCode: result.ErrorCodeConnection,
+		}}
+	}))
+	failed := RunWithRegistry(context.Background(), failReg, []SecurityCandidate{{
+		Target: "demo", ResolvedIP: "127.0.0.1", Port: 6379, Service: "redis",
+	}}, CredentialProbeOptions{EnableUnauthorized: true, EnableEnrichment: true})
+	if calls != 0 || failed.Results[0].Enrichment != nil {
+		t.Fatalf("expected no enrichment on failed probe, calls=%d got=%+v", calls, failed.Results[0])
+	}
+
+	// 3. 父 context 取消后不启动新补采
+	ctx, cancel := context.WithCancel(context.Background())
+	cancelReg := NewRegistry()
+	cancelReg.RegisterAtomicUnauthorized("redis", stubAtomicUnauthorizedChecker(func(context.Context, strategy.Target) registrybridge.Attempt {
+		cancel()
+		return registrybridge.Attempt{Result: result.Attempt{
+			Success:     true,
+			FindingType: result.FindingTypeUnauthorizedAccess,
+		}}
+	}))
+	canceled := RunWithRegistry(ctx, cancelReg, []SecurityCandidate{{
+		Target: "demo", ResolvedIP: "127.0.0.1", Port: 6379, Service: "redis",
+	}}, CredentialProbeOptions{EnableUnauthorized: true, EnableEnrichment: true})
+	if calls != 0 || canceled.Results[0].Enrichment != nil || canceled.Results[0].Status != StatusCanceled {
+		t.Fatalf("expected no enrichment after cancel, calls=%d got=%+v", calls, canceled.Results[0])
+	}
+}
+
+func TestApplyEnrichmentReturnsCopyAndKeepsFindingSemantics(t *testing.T) {
 	original := []core.SecurityResult{{
 		Service:     "redis",
 		ProbeKind:   ProbeKindUnauthorized,
 		FindingType: FindingTypeUnauthorizedAccess,
+		Status:      StatusMatched,
 		Success:     true,
 	}}
 
-	restore := stubEnrichmentRunner(func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-		result.Enrichment = map[string]any{"info_excerpt": "copied"}
-		return result
+	restore := stubEnrichmentRunner(func(_ context.Context, r core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
+		r.Enrichment = map[string]any{"error": "enrichment failed"}
+		return r
 	})
 	defer restore()
 
-	got := applyEnrichment(context.Background(), original, CredentialProbeOptions{
-		EnableEnrichment: true,
-	})
-
+	got := applyEnrichment(context.Background(), original, CredentialProbeOptions{EnableEnrichment: true})
 	if original[0].Enrichment != nil {
-		t.Fatalf("expected original slice to remain untouched, got %+v", original[0])
+		t.Fatalf("expected original slice untouched, got %+v", original[0])
 	}
-	if !reflect.DeepEqual(got[0].Enrichment, map[string]any{"info_excerpt": "copied"}) {
-		t.Fatalf("expected copied slice to contain enrichment, got %+v", got[0])
+	if !got[0].Success || got[0].Status != StatusMatched || !reflect.DeepEqual(got[0].Enrichment, map[string]any{"error": "enrichment failed"}) {
+		t.Fatalf("unexpected enriched copy: %+v", got[0])
 	}
 }
 

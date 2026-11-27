@@ -4,13 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"net"
-	"strconv"
 	"strings"
-	"time"
+	"sync"
 
 	gmysql "github.com/go-sql-driver/mysql"
 
+	"github.com/yrighc/gomap/internal/secprobe/netutil"
 	registrybridge "github.com/yrighc/gomap/pkg/secprobe/registry"
 	"github.com/yrighc/gomap/pkg/secprobe/result"
 	"github.com/yrighc/gomap/pkg/secprobe/strategy"
@@ -44,63 +45,130 @@ func (a Authenticator) AuthenticateOnce(ctx context.Context, target strategy.Tar
 	}}
 }
 
+type nopMySQLLogger struct{}
+
+func (nopMySQLLogger) Print(...any) {}
+
+type ioErrConn struct {
+	net.Conn
+	mu  sync.Mutex
+	err error
+}
+
+func (c *ioErrConn) record(err error) {
+	if err == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.err == nil {
+		c.err = err
+	}
+	c.mu.Unlock()
+}
+
+func (c *ioErrConn) lastErr() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (c *ioErrConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	c.record(err)
+	return n, err
+}
+
+func (c *ioErrConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	c.record(err)
+	return n, err
+}
+
 func pingWithAuth(ctx context.Context, target strategy.Target, cred strategy.Credential) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	timeout := timeoutFromContext(ctx)
-	cfg := gmysql.Config{
-		User:                 cred.Username,
-		Passwd:               cred.Password,
-		Net:                  "tcp",
-		Addr:                 net.JoinHostPort(target.IP, strconv.Itoa(target.Port)),
-		Timeout:              timeout,
-		ReadTimeout:          timeout,
-		WriteTimeout:         timeout,
-		AllowNativePasswords: true,
+
+	var (
+		mu       sync.Mutex
+		tracked  *ioErrConn
+	)
+	cfg := gmysql.NewConfig()
+	cfg.User = cred.Username
+	cfg.Passwd = cred.Password
+	cfg.Net = "tcp"
+	cfg.Addr = netutil.TargetAddr(target)
+	cfg.Timeout = netutil.TimeoutFromContext(ctx)
+	cfg.AllowNativePasswords = true
+	cfg.Logger = nopMySQLLogger{}
+	cfg.DialFunc = func(dctx context.Context, _ string, addr string) (net.Conn, error) {
+		raw, dialErr := (&net.Dialer{}).DialContext(dctx, "tcp", addr)
+		if dialErr != nil {
+			return nil, netutil.ContextError(ctx, dialErr)
+		}
+		wrapped := &ioErrConn{Conn: netutil.BindConn(ctx, raw)}
+		mu.Lock()
+		tracked = wrapped
+		mu.Unlock()
+		return wrapped, nil
 	}
-	db, err := sql.Open("mysql", cfg.FormatDSN())
+
+	connector, err := gmysql.NewConnector(cfg)
 	if err != nil {
 		return err
 	}
+	db := sql.OpenDB(connector)
 	defer func() { _ = db.Close() }()
-	pingCtx, cancel := pingContextFromParent(ctx)
-	defer cancel()
-	return db.PingContext(pingCtx)
+
+	if err := db.PingContext(ctx); err != nil {
+		if isExplicitMySQLAuthFailure(err) && ctx.Err() == nil {
+			return err
+		}
+		if errors.Is(err, gmysql.ErrInvalidConn) {
+			mu.Lock()
+			conn := tracked
+			mu.Unlock()
+			if conn != nil {
+				if underlying := conn.lastErr(); underlying != nil {
+					err = underlying
+				}
+			}
+		}
+		return netutil.ContextError(ctx, err)
+	}
+	return nil
+}
+
+func isExplicitMySQLAuthFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := strings.ToLower(err.Error())
+	return strings.Contains(text, "access denied") || strings.Contains(text, "1045")
 }
 
 func classifyMySQLFailure(err error) result.ErrorCode {
 	if err == nil {
 		return ""
 	}
+	if !isExplicitMySQLAuthFailure(err) {
+		if code, ok := netutil.ClassifyContextError(err); ok {
+			return code
+		}
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return result.ErrorCodeConnection
+	}
 	text := strings.ToLower(err.Error())
 	switch {
-	case errors.Is(err, context.Canceled), strings.Contains(text, "context canceled"):
-		return result.ErrorCodeCanceled
-	case errors.Is(err, context.DeadlineExceeded), strings.Contains(text, "deadline exceeded"), strings.Contains(text, "timeout"), strings.Contains(text, "timed out"):
-		return result.ErrorCodeTimeout
 	case strings.Contains(text, "access denied"), strings.Contains(text, "authentication"), strings.Contains(text, "password"), strings.Contains(text, "credential"), strings.Contains(text, "1045"):
 		return result.ErrorCodeAuthentication
-	case strings.Contains(text, "dial"), strings.Contains(text, "connect"), strings.Contains(text, "connection"), strings.Contains(text, "refused"), strings.Contains(text, "reset by peer"), strings.Contains(text, "no route"):
+	case strings.Contains(text, "dial"), strings.Contains(text, "connect"), strings.Contains(text, "connection"), strings.Contains(text, "refused"), strings.Contains(text, "reset by peer"), strings.Contains(text, "no route"), strings.Contains(text, "broken pipe"), strings.Contains(text, "eof"):
 		return result.ErrorCodeConnection
 	default:
 		return result.ErrorCodeInsufficientConfirmation
 	}
-}
-
-func timeoutFromContext(ctx context.Context) time.Duration {
-	if deadline, ok := ctx.Deadline(); ok {
-		if timeout := time.Until(deadline); timeout > 0 {
-			return timeout
-		}
-	}
-	return 0
-}
-
-func pingContextFromParent(ctx context.Context) (context.Context, context.CancelFunc) {
-	timeout := timeoutFromContext(ctx)
-	if timeout > 0 {
-		return context.WithTimeout(ctx, timeout)
-	}
-	return context.WithCancel(ctx)
 }

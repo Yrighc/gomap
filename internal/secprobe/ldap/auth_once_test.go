@@ -11,6 +11,8 @@ import (
 	"errors"
 	"math/big"
 	"net"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -287,4 +289,112 @@ func mustLDAPTestCertificate(t *testing.T) tls.Certificate {
 		t.Fatalf("x509 key pair: %v", err)
 	}
 	return cert
+}
+
+func TestLDAPAuthenticatorConcurrencyCancelAndTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				_, pass, rErr := readLDAPSimpleBind(conn)
+				if rErr != nil {
+					return
+				}
+				if pass == "secret" {
+					_, _ = conn.Write(successBindResponse())
+					return
+				}
+				// resultCode = 49 (invalidCredentials)
+				_, _ = conn.Write([]byte{0x30, 0x0c, 0x02, 0x01, 0x01, 0x61, 0x07, 0x0a, 0x01, 0x31, 0x04, 0x00, 0x04, 0x00})
+			}(c)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	auth := NewAuthenticator(nil)
+	target := strategy.Target{Host: host, IP: host, Port: port, Protocol: "ldap"}
+
+	var wg sync.WaitGroup
+	errs := make(chan string, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			pass := "wrong"
+			if idx == 3 {
+				pass = "secret"
+			}
+			got := auth.AuthenticateOnce(ctx, target, strategy.Credential{Username: "cn=admin", Password: pass})
+			if idx == 3 {
+				if !got.Result.Success {
+					errs <- "expected success: " + got.Result.Error
+				}
+				return
+			}
+			if got.Result.Success || got.Result.ErrorCode != result.ErrorCodeAuthentication {
+				errs <- "expected auth error, got: " + string(got.Result.ErrorCode)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatal(msg)
+	}
+
+	silentLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("silent listen: %v", err)
+	}
+	defer func() { _ = silentLn.Close() }()
+	hold := make(chan struct{})
+	defer close(hold)
+	go func() {
+		for {
+			c, aErr := silentLn.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				<-hold
+			}(c)
+		}
+	}()
+	sHost, sPortStr, _ := net.SplitHostPort(silentLn.Addr().String())
+	sPort, _ := strconv.Atoi(sPortStr)
+	silentTarget := strategy.Target{Host: sHost, IP: sHost, Port: sPort, Protocol: "ldap"}
+
+	cancelCtx, cancelFn := context.WithTimeout(context.Background(), 5*time.Second)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		cancelFn()
+	}()
+	start := time.Now()
+	canceledOut := auth.AuthenticateOnce(cancelCtx, silentTarget, strategy.Credential{Username: "cn=admin", Password: "p"})
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("cancel took too long: %v", elapsed)
+	}
+	if canceledOut.Result.ErrorCode != result.ErrorCodeCanceled {
+		t.Fatalf("expected canceled, got %+v", canceledOut.Result)
+	}
+
+	toCtx, toCancel := context.WithTimeout(context.Background(), 90*time.Millisecond)
+	defer toCancel()
+	toOut := auth.AuthenticateOnce(toCtx, silentTarget, strategy.Credential{Username: "cn=admin", Password: "p"})
+	if toOut.Result.ErrorCode != result.ErrorCodeTimeout {
+		t.Fatalf("expected timeout, got %+v", toOut.Result)
+	}
 }

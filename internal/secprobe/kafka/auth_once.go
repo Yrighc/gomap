@@ -8,10 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"strconv"
 	"strings"
-	"time"
 
+	"github.com/yrighc/gomap/internal/secprobe/netutil"
 	registrybridge "github.com/yrighc/gomap/pkg/secprobe/registry"
 	"github.com/yrighc/gomap/pkg/secprobe/result"
 	"github.com/yrighc/gomap/pkg/secprobe/strategy"
@@ -71,63 +70,57 @@ func (a Authenticator) AuthenticateOnce(ctx context.Context, target strategy.Tar
 }
 
 func authWithCredential(ctx context.Context, target strategy.Target, cred strategy.Credential) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	timeout := timeoutFromContext(ctx)
-	conn, err := dialKafka(ctx, target, timeout)
+	conn, err := dialKafka(ctx, target)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = conn.Close() }()
 
-	stopCancelWatcher := watchContextCancel(ctx, conn)
-	defer stopCancelWatcher()
-
-	if timeout > 0 {
-		_ = conn.SetDeadline(time.Now().Add(timeout))
-	}
-
 	correlationID := int32(1)
 	if err := writeKafkaRequest(conn, kafkaAPIKeySASLHandshake, kafkaAPIVersionSASLHandshake, correlationID, "gomap-secprobe", encodeKafkaString(kafkaSASLMechanism)); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
+		return netutil.ContextError(ctx, err)
 	}
 	if err := verifyHandshakeResponse(conn, correlationID); err != nil {
+		if !errors.Is(err, errKafkaUnsupportedMechanism) {
+			return netutil.ContextError(ctx, err)
+		}
 		return err
 	}
 
 	correlationID++
 	payload := buildPlainAuthPayload(cred.Username, cred.Password)
 	if err := writeKafkaRequest(conn, kafkaAPIKeySASLAuthenticate, kafkaAPIVersionSASLAuthenticate, correlationID, "gomap-secprobe", encodeKafkaBytes(payload)); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		return netutil.ContextError(ctx, err)
+	}
+	if err := verifyAuthenticateResponse(conn, correlationID); err != nil {
+		if !errors.Is(err, errKafkaAuthenticationFailed) && !errors.Is(err, errKafkaUnsupportedMechanism) {
+			return netutil.ContextError(ctx, err)
 		}
 		return err
 	}
-	return verifyAuthenticateResponse(conn, correlationID)
+	return nil
 }
 
-func dialKafka(ctx context.Context, target strategy.Target, timeout time.Duration) (net.Conn, error) {
-	addr := net.JoinHostPort(target.IP, strconv.Itoa(target.Port))
-	dialer := &net.Dialer{Timeout: timeout}
+func dialKafka(ctx context.Context, target strategy.Target) (net.Conn, error) {
+	addr := netutil.TargetAddr(target)
 	if shouldUseTLS(target) {
-		serverName := target.Host
-		if serverName == "" {
-			serverName = target.IP
+		serverName := netutil.TargetHost(target)
+		if target.Host != "" {
+			serverName = target.Host
 		}
-		return (&tls.Dialer{
-			NetDialer: dialer,
-			Config: &tls.Config{
-				ServerName:         serverName,
-				InsecureSkipVerify: true,
-			},
-		}).DialContext(ctx, "tcp", addr)
+		return netutil.DialTLS(ctx, addr, &tls.Config{
+			ServerName:         serverName,
+			InsecureSkipVerify: true,
+		})
 	}
-	return dialer.DialContext(ctx, "tcp", addr)
+	return netutil.DialTCP(ctx, addr)
 }
 
 func shouldUseTLS(target strategy.Target) bool {
@@ -138,13 +131,12 @@ func classifyKafkaFailure(err error) result.ErrorCode {
 	if err == nil {
 		return ""
 	}
+	if code, ok := netutil.ClassifyContextError(err); ok {
+		return code
+	}
 
 	text := strings.ToLower(err.Error())
 	switch {
-	case errors.Is(err, context.Canceled), strings.Contains(text, "context canceled"):
-		return result.ErrorCodeCanceled
-	case errors.Is(err, context.DeadlineExceeded), strings.Contains(text, "deadline exceeded"), strings.Contains(text, "timeout"), strings.Contains(text, "timed out"):
-		return result.ErrorCodeTimeout
 	case errors.Is(err, errKafkaUnsupportedMechanism),
 		strings.Contains(text, "unsupported sasl"),
 		strings.Contains(text, "unsupported mechanism"),
@@ -369,27 +361,4 @@ func buildPlainAuthPayload(username, password string) []byte {
 	payload = append(payload, 0)
 	payload = append(payload, password...)
 	return payload
-}
-
-func timeoutFromContext(ctx context.Context) time.Duration {
-	if deadline, ok := ctx.Deadline(); ok {
-		if timeout := time.Until(deadline); timeout > 0 {
-			return timeout
-		}
-	}
-	return 0
-}
-
-func watchContextCancel(ctx context.Context, conn net.Conn) func() {
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-done:
-		}
-	}()
-	return func() {
-		close(done)
-	}
 }

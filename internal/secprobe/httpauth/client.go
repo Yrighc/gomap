@@ -10,13 +10,16 @@ import (
 )
 
 type Client struct {
-	http *http.Client
+	http      *http.Client
+	transport *http.Transport
 }
 
 func NewClient(cfg Config) *Client {
 	jar, _ := cookiejar.New(nil)
 
-	transport := &http.Transport{}
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+	}
 	if cfg.InsecureSkipVerify {
 		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
@@ -27,10 +30,13 @@ func NewClient(cfg Config) *Client {
 			Transport: transport,
 			Jar:       jar,
 		},
+		transport: transport,
 	}
 }
 
 func (c *Client) Do(ctx context.Context, req Request) (Response, error) {
+	defer c.transport.CloseIdleConnections()
+
 	httpReq, err := http.NewRequestWithContext(ctx, req.Method, req.URL, bytes.NewReader(req.Body))
 	if err != nil {
 		return Response{}, err

@@ -6,7 +6,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -438,3 +441,95 @@ func TestWithInsecureTLSConfiguresTransport(t *testing.T) {
 }
 
 var _ = tls.VersionTLS13
+
+func TestElasticsearchAuthenticatorRealHTTPSConcurrencyCancelAndTimeout(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			return
+		}
+		user, pass, ok := r.BasicAuth()
+		if ok && user == "elastic" && pass == "secret" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"username":"elastic"}`)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":"security_exception"}`)
+	}))
+	defer srv.Close()
+
+	trimmed := strings.TrimPrefix(srv.URL, "https://")
+	host, portStr, _ := strings.Cut(trimmed, ":")
+	port, _ := strconv.Atoi(portStr)
+	auth := NewAuthenticator(nil)
+	target := strategy.Target{Host: host, IP: host, Port: port, Protocol: "elasticsearch"}
+
+	var wg sync.WaitGroup
+	errs := make(chan string, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			pass := "wrong"
+			if idx == 1 {
+				pass = "secret"
+			}
+			got := auth.AuthenticateOnce(ctx, target, strategy.Credential{Username: "elastic", Password: pass})
+			if idx == 1 {
+				if !got.Result.Success {
+					errs <- "expected success: " + got.Result.Error
+				}
+				return
+			}
+			if got.Result.Success || got.Result.ErrorCode != result.ErrorCodeAuthentication {
+				errs <- "expected auth error, got: " + string(got.Result.ErrorCode)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatal(msg)
+	}
+
+	// 阻塞服务端测试取消与亚秒超时
+	started := make(chan struct{}, 2)
+	hold := make(chan struct{})
+	slowSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-hold:
+		case <-r.Context().Done():
+		}
+	}))
+	defer slowSrv.Close()
+	defer close(hold)
+	sTrimmed := strings.TrimPrefix(slowSrv.URL, "https://")
+	sHost, sPortStr, _ := strings.Cut(sTrimmed, ":")
+	sPort, _ := strconv.Atoi(sPortStr)
+	slowTarget := strategy.Target{Host: sHost, IP: sHost, Port: sPort, Protocol: "elasticsearch"}
+
+	cancelCtx, cancelFn := context.WithTimeout(context.Background(), 5*time.Second)
+	done := make(chan result.Attempt, 1)
+	go func() {
+		done <- auth.AuthenticateOnce(cancelCtx, slowTarget, strategy.Credential{Username: "elastic", Password: "secret"}).Result
+	}()
+	<-started
+	cancelFn()
+	cancelOut := <-done
+	if cancelOut.ErrorCode != result.ErrorCodeCanceled {
+		t.Fatalf("expected canceled code, got %+v", cancelOut)
+	}
+
+	toCtx, toCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer toCancel()
+	toOut := auth.AuthenticateOnce(toCtx, slowTarget, strategy.Credential{Username: "elastic", Password: "secret"})
+	if toOut.Result.ErrorCode != result.ErrorCodeTimeout {
+		t.Fatalf("expected timeout code, got %+v", toOut.Result)
+	}
+}

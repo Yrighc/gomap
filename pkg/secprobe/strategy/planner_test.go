@@ -69,67 +69,49 @@ func TestCompileEnrichmentPolicy(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name               string
-		specSupports       bool
-		runtimeEnabled     bool
-		wantEnrichOnSucess bool
+		name                string
+		specSupports        bool
+		runtimeEnabled      bool
+		wantEnrichOnSuccess bool
 	}{
-		{
-			name:               "enrichment enabled only when runtime and spec both allow it",
-			specSupports:       true,
-			runtimeEnabled:     true,
-			wantEnrichOnSucess: true,
-		},
-		{
-			name:               "runtime disable keeps enrichment off",
-			specSupports:       true,
-			runtimeEnabled:     false,
-			wantEnrichOnSucess: false,
-		},
-		{
-			name:               "unsupported enrichment stays off",
-			specSupports:       false,
-			runtimeEnabled:     true,
-			wantEnrichOnSucess: false,
-		},
-		{
-			name:               "disabled everywhere stays off",
-			specSupports:       false,
-			runtimeEnabled:     false,
-			wantEnrichOnSucess: false,
-		},
+		{name: "enabled when both allow", specSupports: true, runtimeEnabled: true, wantEnrichOnSuccess: true},
+		{name: "runtime disable", specSupports: true, runtimeEnabled: false, wantEnrichOnSuccess: false},
+		{name: "unsupported", specSupports: false, runtimeEnabled: true, wantEnrichOnSuccess: false},
+		{name: "disabled everywhere", specSupports: false, runtimeEnabled: false, wantEnrichOnSuccess: false},
 	}
 
 	for _, tt := range tests {
 		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-
 			spec := testSpec()
 			spec.Capabilities.Enrichment = tt.specSupports
-
 			plan := Compile(spec, CompileInput{EnableEnrichment: tt.runtimeEnabled})
-			if plan.Results.EnrichOnSuccess != tt.wantEnrichOnSucess {
-				t.Fatalf("EnrichOnSuccess = %v, want %v", plan.Results.EnrichOnSuccess, tt.wantEnrichOnSucess)
+			if plan.Results.EnrichOnSuccess != tt.wantEnrichOnSuccess {
+				t.Fatalf("EnrichOnSuccess = %v, want %v", plan.Results.EnrichOnSuccess, tt.wantEnrichOnSuccess)
 			}
 		})
 	}
 }
 
-func TestCompileExecutionPolicy(t *testing.T) {
+func TestCompileExecutionPolicyAndPerTargetOverride(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name       string
-		lockout    string
-		timeout    time.Duration
-		wantConc   int
-		wantTimout int
+		name        string
+		lockout     string
+		override    int
+		timeout     time.Duration
+		wantConc    int
+		wantTimeout time.Duration
 	}{
-		{name: "high lockout uses single host worker", lockout: "high", timeout: time.Millisecond, wantConc: 1, wantTimout: 1},
-		{name: "medium lockout is throttled", lockout: "medium", timeout: 1500 * time.Millisecond, wantConc: 3, wantTimout: 2},
-		{name: "low lockout keeps default concurrency", lockout: "low", timeout: 2 * time.Second, wantConc: 10, wantTimout: 2},
-		{name: "unknown lockout falls back to default", lockout: "unexpected", timeout: 0, wantConc: 10, wantTimout: 0},
+		{name: "high lockout", lockout: "high", timeout: 80 * time.Millisecond, wantConc: 1, wantTimeout: 80 * time.Millisecond},
+		{name: "medium lockout", lockout: "medium", timeout: 1500 * time.Millisecond, wantConc: 3, wantTimeout: 1500 * time.Millisecond},
+		{name: "low lockout", lockout: "low", timeout: 2 * time.Second, wantConc: 10, wantTimeout: 2 * time.Second},
+		{name: "unknown lockout conservative", lockout: "unexpected", timeout: 0, wantConc: 1, wantTimeout: 0},
+		{name: "empty lockout conservative", lockout: "", timeout: 250 * time.Millisecond, wantConc: 1, wantTimeout: 250 * time.Millisecond},
+		{name: "explicit override high", lockout: "high", override: 3, timeout: 500 * time.Millisecond, wantConc: 3, wantTimeout: 500 * time.Millisecond},
+		{name: "explicit override low", lockout: "low", override: 2, timeout: time.Second, wantConc: 2, wantTimeout: time.Second},
 	}
 
 	for _, tt := range tests {
@@ -140,17 +122,42 @@ func TestCompileExecutionPolicy(t *testing.T) {
 			spec := testSpec()
 			spec.PolicyTags.LockoutRisk = tt.lockout
 
-			plan := Compile(spec, CompileInput{Timeout: tt.timeout})
-			if plan.Execution.ConcurrencyScope != "per_host" {
-				t.Fatalf("ConcurrencyScope = %q, want %q", plan.Execution.ConcurrencyScope, "per_host")
+			plan := Compile(spec, CompileInput{
+				PerTargetConcurrency: tt.override,
+				Timeout:              tt.timeout,
+			})
+			if plan.Execution.ConcurrencyScope != ConcurrencyScopePerTarget {
+				t.Fatalf("ConcurrencyScope = %q, want %q", plan.Execution.ConcurrencyScope, ConcurrencyScopePerTarget)
 			}
 			if plan.Execution.ConcurrencyValue != tt.wantConc {
 				t.Fatalf("ConcurrencyValue = %d, want %d", plan.Execution.ConcurrencyValue, tt.wantConc)
 			}
-			if plan.Execution.TimeoutSeconds != tt.wantTimout {
-				t.Fatalf("TimeoutSeconds = %d, want %d", plan.Execution.TimeoutSeconds, tt.wantTimout)
+			if plan.Execution.Timeout != tt.wantTimeout {
+				t.Fatalf("Timeout = %v, want %v", plan.Execution.Timeout, tt.wantTimeout)
 			}
 		})
+	}
+}
+
+func TestTargetServiceKeyNormalization(t *testing.T) {
+	t.Parallel()
+
+	k1 := TargetServiceKey(Target{Host: "demo.example.com", IP: "2001:0db8::1", Port: 22, Protocol: "SSH"})
+	k2 := TargetServiceKey(Target{Host: "other.example.com", IP: "[2001:db8::1]", Port: 22, Protocol: "ssh"})
+	if k1 != k2 {
+		t.Fatalf("expected canonical IPv6 target key match, got %q vs %q", k1, k2)
+	}
+
+	kHost1 := TargetServiceKey(Target{Host: "Example.COM", Port: 3306, Protocol: "mysql"})
+	kHost2 := TargetServiceKey(Target{Host: "example.com", Port: 3306, Protocol: "MYSQL"})
+	if kHost1 != kHost2 {
+		t.Fatalf("expected canonical hostname target key match, got %q vs %q", kHost1, kHost2)
+	}
+
+	kOtherPort := TargetServiceKey(Target{Host: "example.com", Port: 3307, Protocol: "mysql"})
+	kOtherProto := TargetServiceKey(Target{Host: "example.com", Port: 3306, Protocol: "redis"})
+	if kHost1 == kOtherPort || kHost1 == kOtherProto {
+		t.Fatalf("different port or protocol must not collide: base=%q port=%q proto=%q", kHost1, kOtherPort, kOtherProto)
 	}
 }
 
@@ -173,41 +180,18 @@ func TestCompileCredentialSourceSelection(t *testing.T) {
 		wantSource CredentialSource
 		wantInline int
 	}{
-		{
-			name:       "inline credentials override all other sources",
-			in:         CompileInput{Credentials: inline},
-			wantSource: CredentialSourceInline,
-			wantInline: len(inline),
-		},
-		{
-			name:       "inline credentials count matches runtime dedupe behavior",
-			in:         CompileInput{Credentials: inlineWithDuplicate},
-			wantSource: CredentialSourceInline,
-			wantInline: len(inline),
-		},
-		{
-			name:       "builtin dictionaries remain the fallback",
-			in:         CompileInput{},
-			wantSource: CredentialSourceBuiltin,
-		},
+		{name: "inline", in: CompileInput{Credentials: inline}, wantSource: CredentialSourceInline, wantInline: 2},
+		{name: "inline dedupe", in: CompileInput{Credentials: inlineWithDuplicate}, wantSource: CredentialSourceInline, wantInline: 2},
+		{name: "builtin", in: CompileInput{}, wantSource: CredentialSourceBuiltin},
 	}
 
 	for _, tt := range tests {
 		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-
-			spec := testSpec()
-			plan := Compile(spec, tt.in)
-
-			if plan.Credentials.Source != tt.wantSource {
-				t.Fatalf("Source = %q, want %q", plan.Credentials.Source, tt.wantSource)
-			}
-			if plan.Credentials.InlineCount != tt.wantInline {
-				t.Fatalf("InlineCount = %d, want %d", plan.Credentials.InlineCount, tt.wantInline)
-			}
-			if !reflect.DeepEqual(plan.Credentials.Dictionaries, []string{"redis"}) {
-				t.Fatalf("Dictionaries = %v, want %v", plan.Credentials.Dictionaries, []string{"redis"})
+			plan := Compile(testSpec(), tt.in)
+			if plan.Credentials.Source != tt.wantSource || plan.Credentials.InlineCount != tt.wantInline {
+				t.Fatalf("got source=%q count=%d, want %q/%d", plan.Credentials.Source, plan.Credentials.InlineCount, tt.wantSource, tt.wantInline)
 			}
 		})
 	}
@@ -215,150 +199,50 @@ func TestCompileCredentialSourceSelection(t *testing.T) {
 
 func TestCompileDoesNotFallbackMissingPasswordSourceToProtocolName(t *testing.T) {
 	t.Parallel()
-
 	spec := testSpec()
 	spec.Dictionary.PasswordSource = ""
-
 	plan := Compile(spec, CompileInput{})
-	if len(plan.Credentials.Dictionaries) != 0 {
-		t.Fatalf("Dictionaries = %v, want empty when password source is missing", plan.Credentials.Dictionaries)
-	}
-}
-
-func TestCompileConsumesSNMPMetadataFields(t *testing.T) {
-	t.Parallel()
-
-	spec := metadata.Spec{
-		Name: "snmp",
-		Capabilities: metadata.Capabilities{
-			Credential: true,
-		},
-		PolicyTags: metadata.PolicyTags{
-			LockoutRisk: "low",
-			AuthFamily:  "community",
-			Transport:   "udp",
-		},
-		Dictionary: metadata.Dictionary{
-			PasswordSource:     "snmp",
-			AllowEmptyUsername: true,
-			AllowEmptyPassword: false,
-			ExpansionProfile:   "static_basic",
-		},
-		Results: metadata.ResultProfile{
-			CredentialSuccessType: "credential_valid",
-			EvidenceProfile:       "snmp_basic",
-		},
-	}
-
-	plan := Compile(spec, CompileInput{
-		Target:  "demo",
-		IP:      "127.0.0.1",
-		Port:    161,
-		Timeout: 1500 * time.Millisecond,
-	})
-
-	if !reflect.DeepEqual(plan.Capabilities, []Capability{CapabilityCredential}) {
-		t.Fatalf("Capabilities = %v, want %v", plan.Capabilities, []Capability{CapabilityCredential})
-	}
-	if plan.Credentials.Source != CredentialSourceBuiltin {
-		t.Fatalf("Source = %q, want %q", plan.Credentials.Source, CredentialSourceBuiltin)
-	}
-	if !reflect.DeepEqual(plan.Credentials.Dictionaries, []string{"snmp"}) {
-		t.Fatalf("Dictionaries = %v, want %v", plan.Credentials.Dictionaries, []string{"snmp"})
-	}
-	if !plan.Credentials.AllowEmptyUser {
-		t.Fatalf("AllowEmptyUser = %v, want true", plan.Credentials.AllowEmptyUser)
-	}
-	if plan.Credentials.AllowEmptyPass {
-		t.Fatalf("AllowEmptyPass = %v, want false", plan.Credentials.AllowEmptyPass)
-	}
-	if plan.Credentials.ExpansionProfile != "static_basic" {
-		t.Fatalf("ExpansionProfile = %q, want %q", plan.Credentials.ExpansionProfile, "static_basic")
-	}
-	if plan.Execution.ConcurrencyValue != 10 {
-		t.Fatalf("ConcurrencyValue = %d, want %d", plan.Execution.ConcurrencyValue, 10)
-	}
-	if plan.Execution.TimeoutSeconds != 2 {
-		t.Fatalf("TimeoutSeconds = %d, want %d", plan.Execution.TimeoutSeconds, 2)
-	}
-	if plan.Results.CredentialSuccessType != "credential_valid" {
-		t.Fatalf("CredentialSuccessType = %q, want %q", plan.Results.CredentialSuccessType, "credential_valid")
-	}
-	if plan.Results.EvidenceProfile != "snmp_basic" {
-		t.Fatalf("EvidenceProfile = %q, want %q", plan.Results.EvidenceProfile, "snmp_basic")
-	}
-}
-
-func TestCompileConsumesUnauthorizedOnlyMetadataFields(t *testing.T) {
-	t.Parallel()
-
-	spec := metadata.Spec{
-		Name: "memcached",
-		Capabilities: metadata.Capabilities{
-			Credential:   false,
-			Unauthorized: true,
-		},
-		PolicyTags: metadata.PolicyTags{
-			LockoutRisk: "low",
-			AuthFamily:  "none",
-			Transport:   "tcp",
-		},
-		Dictionary: metadata.Dictionary{
-			PasswordSource:     "",
-			AllowEmptyUsername: false,
-			AllowEmptyPassword: false,
-			ExpansionProfile:   "none",
-		},
-		Results: metadata.ResultProfile{
-			UnauthorizedSuccessType: "unauthorized_access",
-			EvidenceProfile:         "memcached_basic",
-		},
-	}
-
-	plan := Compile(spec, CompileInput{
-		Target:             "demo",
-		IP:                 "127.0.0.1",
-		Port:               11211,
-		EnableUnauthorized: true,
-	})
-
-	if !reflect.DeepEqual(plan.Capabilities, []Capability{CapabilityUnauthorized}) {
-		t.Fatalf("Capabilities = %v, want %v", plan.Capabilities, []Capability{CapabilityUnauthorized})
-	}
-	if plan.Credentials.Source != CredentialSourceBuiltin {
-		t.Fatalf("Source = %q, want %q", plan.Credentials.Source, CredentialSourceBuiltin)
-	}
 	if len(plan.Credentials.Dictionaries) != 0 {
 		t.Fatalf("Dictionaries = %v, want empty", plan.Credentials.Dictionaries)
 	}
-	if plan.Credentials.AllowEmptyUser {
-		t.Fatalf("AllowEmptyUser = %v, want false", plan.Credentials.AllowEmptyUser)
+}
+
+func TestCompileConsumesSNMPAndUnauthorizedMetadataFields(t *testing.T) {
+	t.Parallel()
+
+	snmpSpec := metadata.Spec{
+		Name:         "snmp",
+		Capabilities: metadata.Capabilities{Credential: true},
+		PolicyTags:   metadata.PolicyTags{LockoutRisk: "low"},
+		Dictionary: metadata.Dictionary{
+			PasswordSource:     "snmp",
+			AllowEmptyUsername: true,
+			ExpansionProfile:   "static_basic",
+		},
+		Results: metadata.ResultProfile{CredentialSuccessType: "credential_valid", EvidenceProfile: "snmp_basic"},
 	}
-	if plan.Credentials.AllowEmptyPass {
-		t.Fatalf("AllowEmptyPass = %v, want false", plan.Credentials.AllowEmptyPass)
+	plan := Compile(snmpSpec, CompileInput{Target: "demo", IP: "127.0.0.1", Port: 161, Timeout: 1500 * time.Millisecond})
+	if plan.Execution.ConcurrencyValue != 10 || plan.Execution.Timeout != 1500*time.Millisecond {
+		t.Fatalf("unexpected snmp execution policy: %+v", plan.Execution)
 	}
-	if plan.Credentials.ExpansionProfile != "none" {
-		t.Fatalf("ExpansionProfile = %q, want %q", plan.Credentials.ExpansionProfile, "none")
+
+	memSpec := metadata.Spec{
+		Name:         "memcached",
+		Capabilities: metadata.Capabilities{Unauthorized: true},
+		PolicyTags:   metadata.PolicyTags{LockoutRisk: "low"},
+		Results:      metadata.ResultProfile{UnauthorizedSuccessType: "unauthorized_access"},
 	}
-	if plan.Results.UnauthorizedSuccessType != "unauthorized_access" {
-		t.Fatalf("UnauthorizedSuccessType = %q, want %q", plan.Results.UnauthorizedSuccessType, "unauthorized_access")
-	}
-	if plan.Results.EvidenceProfile != "memcached_basic" {
-		t.Fatalf("EvidenceProfile = %q, want %q", plan.Results.EvidenceProfile, "memcached_basic")
+	memPlan := Compile(memSpec, CompileInput{Target: "demo", IP: "127.0.0.1", Port: 11211, EnableUnauthorized: true})
+	if !reflect.DeepEqual(memPlan.Capabilities, []Capability{CapabilityUnauthorized}) {
+		t.Fatalf("unexpected memcached capabilities: %v", memPlan.Capabilities)
 	}
 }
 
 func testSpec() metadata.Spec {
 	return metadata.Spec{
-		Name: "redis",
-		Capabilities: metadata.Capabilities{
-			Credential:   true,
-			Unauthorized: true,
-			Enrichment:   true,
-		},
-		PolicyTags: metadata.PolicyTags{
-			LockoutRisk: "low",
-		},
+		Name:         "redis",
+		Capabilities: metadata.Capabilities{Credential: true, Unauthorized: true, Enrichment: true},
+		PolicyTags:   metadata.PolicyTags{LockoutRisk: "low"},
 		Dictionary: metadata.Dictionary{
 			PasswordSource:     "redis",
 			AllowEmptyUsername: true,

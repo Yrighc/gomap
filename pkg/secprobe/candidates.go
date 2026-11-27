@@ -2,6 +2,7 @@ package secprobe
 
 import (
 	"sort"
+	"strconv"
 
 	"github.com/yrighc/gomap/pkg/assetprobe"
 )
@@ -36,7 +37,7 @@ func buildCandidatesWithRegistry(res *assetprobe.ScanResult, opts CredentialProb
 	out := make([]SecurityCandidate, 0, len(res.Ports))
 	seen := make(map[string]struct{}, len(res.Ports))
 	appendCandidate := func(candidate SecurityCandidate) {
-		key := candidate.Target + "\x00" + candidate.ResolvedIP + "\x00" + candidate.Service + "\x00" + string(rune(candidate.Port))
+		key := candidate.Target + "\x00" + candidate.ResolvedIP + "\x00" + candidate.Service + "\x00" + strconv.Itoa(candidate.Port)
 		if _, ok := seen[key]; ok {
 			return
 		}

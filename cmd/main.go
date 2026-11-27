@@ -60,6 +60,10 @@ var newWeakTargetScanner = func(opts assetprobe.Options) (weakTargetScanner, err
 	return assetprobe.NewScanner(opts)
 }
 
+var newWeakSignalContext = func() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt)
+}
+
 var runPortWeakProbe = func(ctx context.Context, res *assetprobe.ScanResult, opts secprobe.CredentialProbeOptions) *secprobe.RunResult {
 	candidates := secprobe.BuildCandidates(res, opts)
 	result := secprobe.Run(ctx, candidates, opts)
@@ -332,8 +336,9 @@ func runWeak(args []string) {
 	ips := fs.String("ips", "", "[必选，和 -target 二选一] 多个目标用逗号分隔，支持 IP/域名/CIDR")
 	ports := fs.String("ports", "21,22,23,3306,5432,6379", "[可选] 端口表达式，例如 21,22,3306")
 	protocols := fs.String("protocols", "", "[可选] 仅探测指定协议，逗号分隔")
-	timeout := fs.Int("timeout", 1, "[可选] 资产发现与 secprobe 超时秒数")
-	weakConcurrency := fs.Int("weak-concurrency", 10, "[可选] secprobe 并发数")
+	timeout := fs.Int("timeout", 1, "[可选] 资产发现与 secprobe 单次操作超时秒数")
+	weakConcurrency := fs.Int("weak-concurrency", 10, "[可选] secprobe 全局在途操作并发数")
+	weakPerTarget := fs.Int("weak-per-target", 0, "[可选] secprobe 单目标服务凭据并发数（0=按协议策略）")
 	inlineCreds := fs.String("up", "", "[可选] 内联凭证，格式 'admin : admin,root : root'")
 	credFile := fs.String("upf", "", "[可选] 凭证文件，一行一个 'admin : admin'")
 	stopOnSuccess := fs.Bool("stop-on-success", true, "[可选] 单目标命中后停止继续尝试")
@@ -366,12 +371,19 @@ func runWeak(args []string) {
 		fmt.Fprintln(os.Stderr, formatPositiveArgError("weak-concurrency", *weakConcurrency, "-weak-concurrency 10"))
 		exitWeak(1)
 	}
+	if *weakPerTarget < 0 {
+		fmt.Fprintln(os.Stderr, formatNonNegativeArgError("weak-per-target", *weakPerTarget, "-weak-per-target 3"))
+		exitWeak(1)
+	}
 
 	creds, err := collectCredentials(*inlineCreds, *credFile)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		exitWeak(1)
 	}
+
+	ctx, stop := newWeakSignalContext()
+	defer stop()
 
 	discoveryTimeout := time.Duration(*timeout) * time.Second
 	eventWriter := newVerboseEventWriter(os.Stderr, isBatchTargetInput(*target, *ips))
@@ -389,7 +401,7 @@ func runWeak(args []string) {
 		exitWeak(1)
 	}
 
-	batchRes, err := scanner.ScanTargets(context.Background(), targets, assetprobe.ScanCommonOptions{
+	batchRes, err := scanner.ScanTargets(ctx, targets, assetprobe.ScanCommonOptions{
 		PortSpec: *ports,
 		Protocol: assetprobe.ProtocolTCP,
 		Timeout:  discoveryTimeout,
@@ -400,19 +412,24 @@ func runWeak(args []string) {
 			exitWeak(1)
 		}
 	}
+	if ctx.Err() != nil {
+		fmt.Fprintf(os.Stderr, "weak scan canceled: %v\n", ctx.Err())
+		exitWeak(1)
+	}
 	if batchRes == nil {
 		fmt.Fprintln(os.Stderr, "batch scan finished with no results")
 		exitWeak(1)
 	}
 
 	secprobeOpts := secprobe.CredentialProbeOptions{
-		Protocols:          splitComma(*protocols),
-		Concurrency:        *weakConcurrency,
-		Timeout:            discoveryTimeout,
-		StopOnSuccess:      *stopOnSuccess,
-		Credentials:        creds,
-		EnableUnauthorized: *enableUnauthorized,
-		EnableEnrichment:   *enableEnrichment,
+		Protocols:            splitComma(*protocols),
+		Concurrency:          *weakConcurrency,
+		PerTargetConcurrency: *weakPerTarget,
+		Timeout:              discoveryTimeout,
+		StopOnSuccess:        *stopOnSuccess,
+		Credentials:          creds,
+		EnableUnauthorized:   *enableUnauthorized,
+		EnableEnrichment:     *enableEnrichment,
 	}
 
 	candidates := make([]secprobe.SecurityCandidate, 0)
@@ -428,9 +445,10 @@ func runWeak(args []string) {
 		candidates = append(candidates, secprobe.BuildCandidates(item.Result, secprobeOpts)...)
 	}
 
-	result := runWeakProbe(context.Background(), candidates, secprobeOpts)
+	result := runWeakProbe(ctx, candidates, secprobeOpts)
 	if *verbose {
 		printVerboseWeakFindings(os.Stderr, result.Results)
+		printVerboseWeakSummary(os.Stderr, result.Meta)
 	}
 	output, err := result.ToJSON(!*jsonLines)
 	if err != nil {
@@ -438,6 +456,9 @@ func runWeak(args []string) {
 		exitWeak(1)
 	}
 	fmt.Println(string(output))
+	if ctx.Err() != nil {
+		exitWeak(1)
+	}
 }
 
 func runPort(args []string) {
@@ -483,7 +504,8 @@ func runPort(args []string) {
 	jsonLines := fs.Bool("jl", false, "[可选] 最终结果按单行 JSON 输出（JSONL）")
 	enableWeak := fs.Bool("weak", false, "[可选] 在端口扫描后执行账号口令探测")
 	weakProtocols := fs.String("weak-protocols", "", "[可选] 限定 weak 探测协议，逗号分隔")
-	weakConcurrency := fs.Int("weak-concurrency", 10, "[可选] weak 探测并发数")
+	weakConcurrency := fs.Int("weak-concurrency", 10, "[可选] weak 全局在途操作并发数")
+	weakPerTarget := fs.Int("weak-per-target", 0, "[可选] weak 单目标服务凭据并发数（0=按协议策略）")
 	weakStopOnSuccess := fs.Bool("weak-stop-on-success", true, "[可选] weak 命中后停止继续尝试")
 	weakEnableUnauthorized := fs.Bool("weak-enable-unauth", false, "[可选] 启用 weak 未授权访问探测")
 	weakEnableEnrichment := fs.Bool("weak-enable-enrichment", false, "[可选] 为 weak 命中结果追加补充信息")
@@ -534,6 +556,10 @@ func runPort(args []string) {
 	}
 	if *enableWeak && *weakConcurrency <= 0 {
 		fmt.Fprintln(os.Stderr, formatPositiveArgError("weak-concurrency", *weakConcurrency, "-weak-concurrency 10"))
+		exitPort(1)
+	}
+	if *enableWeak && *weakPerTarget < 0 {
+		fmt.Fprintln(os.Stderr, formatNonNegativeArgError("weak-per-target", *weakPerTarget, "-weak-per-target 3"))
 		exitPort(1)
 	}
 	if err := validateEnumArg("proto", *proto, []string{"tcp", "udp"}, "-proto tcp"); err != nil {
@@ -610,6 +636,15 @@ func runPort(args []string) {
 		exitPort(1)
 	}
 
+	// Security cancellation must survive target boundaries without changing the
+	// asset scan's context or dropping already collected asset/CSV output.
+	var weakCtx context.Context
+	if *enableWeak {
+		var stopWeak context.CancelFunc
+		weakCtx, stopWeak = newWeakSignalContext()
+		defer stopWeak()
+	}
+
 	for _, item := range batchRes.Results {
 		if item.Error != "" {
 			fmt.Fprintf(os.Stderr, "scan %s failed: %s\n", item.Target, item.Error)
@@ -628,12 +663,14 @@ func runPort(args []string) {
 			weakOpts := buildPortWeakProbeOptions(
 				*weakProtocols,
 				*weakConcurrency,
+				*weakPerTarget,
 				time.Duration(*timeout)*time.Second,
 				*weakStopOnSuccess,
 				*weakEnableUnauthorized,
 				*weakEnableEnrichment,
 			)
-			security = runPortWeakProbe(context.Background(), res, weakOpts)
+			// An already canceled Run reports canceled candidates without network I/O.
+			security = runPortWeakProbe(weakCtx, res, weakOpts)
 		}
 		output, _ := marshalPortOutput(res, security, !*jsonLines)
 		fmt.Println(string(output))
@@ -668,6 +705,12 @@ func runPort(args []string) {
 				fmt.Fprintf(os.Stderr, "刷新 port.csv 失败: %v\n", err)
 			}
 		}
+	}
+	// Every asset and CSV row has been emitted/flushed before os.Exit, which
+	// does not run deferred functions.
+	if weakCtx != nil && weakCtx.Err() != nil {
+		fmt.Fprintf(os.Stderr, "weak scan canceled: %v\n", weakCtx.Err())
+		exitPort(1)
 	}
 }
 
@@ -1004,6 +1047,21 @@ func printVerboseWeakFindings(w io.Writer, results []secprobe.SecurityResult) {
 	}
 }
 
+func printVerboseWeakSummary(w io.Writer, meta secprobe.SecurityMeta) {
+	if w == nil {
+		return
+	}
+	fmt.Fprintf(
+		w,
+		"弱口令探测完成：候选=%d 已尝试=%d 命中=%d 失败=%d 跳过=%d\n",
+		meta.Candidates,
+		meta.Attempted,
+		meta.Succeeded,
+		meta.Failed,
+		meta.Skipped,
+	)
+}
+
 func validatePortFlag(spec string) error {
 	for _, segment := range strings.Split(spec, ",") {
 		segment = strings.TrimSpace(segment)
@@ -1227,14 +1285,15 @@ func splitComma(v string) []string {
 	return out
 }
 
-func buildPortWeakProbeOptions(protocols string, concurrency int, timeout time.Duration, stopOnSuccess bool, enableUnauthorized bool, enableEnrichment bool) secprobe.CredentialProbeOptions {
+func buildPortWeakProbeOptions(protocols string, concurrency int, perTargetConcurrency int, timeout time.Duration, stopOnSuccess bool, enableUnauthorized bool, enableEnrichment bool) secprobe.CredentialProbeOptions {
 	return secprobe.CredentialProbeOptions{
-		Protocols:          splitComma(protocols),
-		Concurrency:        concurrency,
-		Timeout:            timeout,
-		StopOnSuccess:      stopOnSuccess,
-		EnableUnauthorized: enableUnauthorized,
-		EnableEnrichment:   enableEnrichment,
+		Protocols:            splitComma(protocols),
+		Concurrency:          concurrency,
+		PerTargetConcurrency: perTargetConcurrency,
+		Timeout:              timeout,
+		StopOnSuccess:        stopOnSuccess,
+		EnableUnauthorized:   enableUnauthorized,
+		EnableEnrichment:     enableEnrichment,
 	}
 }
 

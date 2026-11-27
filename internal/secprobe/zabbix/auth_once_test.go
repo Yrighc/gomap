@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -296,5 +297,52 @@ func newZabbixTLSServer(t *testing.T, addr string, handler http.Handler) (*httpt
 
 	return srv, func() {
 		srv.Close()
+	}
+}
+
+func TestZabbixAuthenticatorConcurrency(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		params, _ := payload["params"].(map[string]any)
+		w.Header().Set("Content-Type", "application/json")
+		if params["password"] == "zabbix" {
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","result":"token-1","id":1}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","error":{"code":-32602,"message":"incorrect"},"id":1}`)
+	}))
+	defer srv.Close()
+
+	auth := NewAuthenticator(nil)
+	target := zabbixTargetFromURL(t, srv.URL)
+	var wg sync.WaitGroup
+	errs := make(chan string, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			pass := "wrong"
+			if idx == 3 {
+				pass = "zabbix"
+			}
+			got := auth.AuthenticateOnce(ctx, target, strategy.Credential{Username: "Admin", Password: pass})
+			if idx == 3 {
+				if !got.Result.Success {
+					errs <- "expected success: " + got.Result.Error
+				}
+				return
+			}
+			if got.Result.Success || got.Result.ErrorCode != result.ErrorCodeAuthentication {
+				errs <- "expected auth error, got: " + string(got.Result.ErrorCode)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatal(msg)
 	}
 }

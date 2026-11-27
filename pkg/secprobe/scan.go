@@ -15,6 +15,13 @@ func Scan(ctx context.Context, req ScanRequest) ScanResult {
 	if strings.TrimSpace(req.Target) == "" {
 		return ScanResult{Error: "target is required"}
 	}
+	if req.PerTargetConcurrency < 0 {
+		return ScanResult{
+			Target:     req.Target,
+			ResolvedIP: req.ResolvedIP,
+			Error:      "invalid per_target_concurrency: must be >= 0",
+		}
+	}
 	candidates, unsupported, err := buildScanCandidates(req)
 	if err != nil {
 		return ScanResult{
@@ -25,11 +32,12 @@ func Scan(ctx context.Context, req ScanRequest) ScanResult {
 	}
 
 	opts := CredentialProbeOptions{
-		Concurrency:        req.Concurrency,
-		Timeout:            req.Timeout,
-		StopOnSuccess:      req.StopOnSuccess,
-		EnableEnrichment:   req.EnableEnrichment,
-		EnableUnauthorized: req.EnableUnauthorized,
+		Concurrency:          req.Concurrency,
+		PerTargetConcurrency: req.PerTargetConcurrency,
+		Timeout:              req.Timeout,
+		StopOnSuccess:        req.StopOnSuccess,
+		EnableEnrichment:     req.EnableEnrichment,
+		EnableUnauthorized:   req.EnableUnauthorized,
 	}
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = 10
@@ -119,6 +127,7 @@ func unsupportedScanResult(req ScanRequest, resolvedIP string, item ScanService)
 		Service:     strings.TrimSpace(item.Service),
 		ProbeKind:   ProbeKindCredential,
 		FindingType: FindingTypeCredentialValid,
+		Status:      StatusSkipped,
 		Error:       fmt.Sprintf("unsupported service %q on port %d", item.Service, item.Port),
 	}
 }

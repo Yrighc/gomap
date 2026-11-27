@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/yrighc/gomap/internal/secprobe/netutil"
 	registrybridge "github.com/yrighc/gomap/pkg/secprobe/registry"
 	"github.com/yrighc/gomap/pkg/secprobe/result"
 	"github.com/yrighc/gomap/pkg/secprobe/strategy"
@@ -61,26 +61,20 @@ func (a Authenticator) AuthenticateOnce(ctx context.Context, target strategy.Tar
 }
 
 func authWithCredential(ctx context.Context, target strategy.Target, cred strategy.Credential) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	timeout := timeoutFromContext(ctx)
-	conn, err := dialActiveMQ(ctx, target, timeout)
+	conn, err := netutil.DialTCP(ctx, netutil.TargetAddr(target))
 	if err != nil {
 		return err
 	}
 	defer func() { _ = conn.Close() }()
 
-	stopCancelWatcher := watchContextCancel(ctx, conn)
-	defer stopCancelWatcher()
-
-	deadline := time.Time{}
-	if timeout > 0 {
-		deadline = time.Now().Add(timeout)
-		_ = conn.SetDeadline(deadline)
-	}
-
+	deadline, _ := ctx.Deadline()
 	reader := bufio.NewReader(conn)
 	discardOptionalBanner(conn, reader, deadline)
 
@@ -93,26 +87,14 @@ func authWithCredential(ctx context.Context, target strategy.Target, cred strate
 			"passcode":       cred.Password,
 		},
 	}); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
+		return netutil.ContextError(ctx, err)
 	}
 
 	response, err := readSTOMPFrame(reader)
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
+		return netutil.ContextError(ctx, err)
 	}
 	return interpretSTOMPResponse(response)
-}
-
-func dialActiveMQ(ctx context.Context, target strategy.Target, timeout time.Duration) (net.Conn, error) {
-	addr := net.JoinHostPort(target.IP, strconv.Itoa(target.Port))
-	dialer := &net.Dialer{Timeout: timeout}
-	return dialer.DialContext(ctx, "tcp", addr)
 }
 
 func stompHost(target strategy.Target) string {
@@ -219,13 +201,12 @@ func classifyActiveMQFailure(err error) result.ErrorCode {
 	if err == nil {
 		return ""
 	}
+	if code, ok := netutil.ClassifyContextError(err); ok {
+		return code
+	}
 
 	text := strings.ToLower(err.Error())
 	switch {
-	case errors.Is(err, context.Canceled), strings.Contains(text, "context canceled"):
-		return result.ErrorCodeCanceled
-	case errors.Is(err, context.DeadlineExceeded), strings.Contains(text, "deadline exceeded"), strings.Contains(text, "timeout"), strings.Contains(text, "timed out"), strings.Contains(text, "i/o timeout"):
-		return result.ErrorCodeTimeout
 	case errors.Is(err, errActiveMQAuthenticationFailed),
 		strings.Contains(text, "authentication failed"),
 		strings.Contains(text, "invalid credentials"),
@@ -250,28 +231,5 @@ func classifyActiveMQFailure(err error) result.ErrorCode {
 		return result.ErrorCodeConnection
 	default:
 		return result.ErrorCodeInsufficientConfirmation
-	}
-}
-
-func timeoutFromContext(ctx context.Context) time.Duration {
-	if deadline, ok := ctx.Deadline(); ok {
-		if timeout := time.Until(deadline); timeout > 0 {
-			return timeout
-		}
-	}
-	return 0
-}
-
-func watchContextCancel(ctx context.Context, conn net.Conn) func() {
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-done:
-		}
-	}()
-	return func() {
-		close(done)
 	}
 }

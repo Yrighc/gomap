@@ -13,6 +13,8 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -453,4 +455,118 @@ func mustKafkaTestCertificate(t *testing.T) tls.Certificate {
 		t.Fatalf("x509 key pair: %v", err)
 	}
 	return cert
+}
+
+func TestKafkaAuthenticatorConcurrencyCancelAndTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				hs, rErr := readKafkaRequest(conn)
+				if rErr != nil {
+					return
+				}
+				_ = writeKafkaResponse(conn, hs.correlationID, buildHandshakeResponseBody(0, []string{"PLAIN"}))
+				authReq, rErr := readKafkaRequest(conn)
+				if rErr != nil {
+					return
+				}
+				authBytes, _ := decodeKafkaBytes(authReq.body)
+				_, pass, _ := decodeKafkaPlainToken(authBytes)
+				if pass == "secret" {
+					_ = writeKafkaResponse(conn, authReq.correlationID, buildAuthenticateResponseBody(0, "", nil))
+					return
+				}
+				_ = writeKafkaResponse(conn, authReq.correlationID, buildAuthenticateResponseBody(58, "SASL authentication failed", nil))
+			}(c)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	auth := NewAuthenticator(nil)
+	target := strategy.Target{Host: host, IP: host, Port: port, Protocol: "kafka"}
+
+	var wg sync.WaitGroup
+	errs := make(chan string, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			pass := "wrong"
+			if idx == 1 {
+				pass = "secret"
+			}
+			got := auth.AuthenticateOnce(ctx, target, strategy.Credential{Username: "admin", Password: pass})
+			if idx == 1 {
+				if !got.Result.Success {
+					errs <- "expected success: " + got.Result.Error
+				}
+				return
+			}
+			if got.Result.Success || got.Result.ErrorCode != result.ErrorCodeAuthentication {
+				errs <- "expected auth error, got: " + string(got.Result.ErrorCode)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatal(msg)
+	}
+
+	silentLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("silent listen: %v", err)
+	}
+	defer func() { _ = silentLn.Close() }()
+	hold := make(chan struct{})
+	defer close(hold)
+	go func() {
+		for {
+			c, aErr := silentLn.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				<-hold
+			}(c)
+		}
+	}()
+	sHost, sPortStr, _ := net.SplitHostPort(silentLn.Addr().String())
+	sPort, _ := strconv.Atoi(sPortStr)
+	silentTarget := strategy.Target{Host: sHost, IP: sHost, Port: sPort, Protocol: "kafka"}
+
+	cancelCtx, cancelFn := context.WithTimeout(context.Background(), 5*time.Second)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		cancelFn()
+	}()
+	start := time.Now()
+	canceledOut := auth.AuthenticateOnce(cancelCtx, silentTarget, strategy.Credential{Username: "admin", Password: "p"})
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("cancel took too long: %v", elapsed)
+	}
+	if canceledOut.Result.ErrorCode != result.ErrorCodeCanceled {
+		t.Fatalf("expected canceled, got %+v", canceledOut.Result)
+	}
+
+	toCtx, toCancel := context.WithTimeout(context.Background(), 90*time.Millisecond)
+	defer toCancel()
+	toOut := auth.AuthenticateOnce(toCtx, silentTarget, strategy.Credential{Username: "admin", Password: "p"})
+	if toOut.Result.ErrorCode != result.ErrorCodeTimeout {
+		t.Fatalf("expected timeout, got %+v", toOut.Result)
+	}
 }

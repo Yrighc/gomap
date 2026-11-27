@@ -2,6 +2,30 @@ package result
 
 import "testing"
 
+func TestParseStatus(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		raw    string
+		want   Status
+		wantOK bool
+	}{
+		{raw: "completed", want: StatusCompleted, wantOK: true},
+		{raw: "matched", want: StatusMatched, wantOK: true},
+		{raw: "interrupted", want: StatusInterrupted, wantOK: true},
+		{raw: "canceled", want: StatusCanceled, wantOK: true},
+		{raw: "skipped", want: StatusSkipped, wantOK: true},
+		{raw: "unknown", wantOK: false},
+	}
+
+	for _, tt := range tests {
+		got, ok := ParseStatus(tt.raw)
+		if ok != tt.wantOK || got != tt.want {
+			t.Fatalf("ParseStatus(%q) = (%q, %v), want (%q, %v)", tt.raw, got, ok, tt.want, tt.wantOK)
+		}
+	}
+}
+
 func TestParseFindingType(t *testing.T) {
 	t.Parallel()
 
@@ -43,9 +67,11 @@ func TestParseErrorCode(t *testing.T) {
 		want   ErrorCode
 		wantOK bool
 	}{
-		{name: "timeout is stable across formats", raw: "timeout", want: ErrorCodeTimeout, wantOK: true},
-		{name: "snake case insufficient confirmation", raw: "insufficient_confirmation", want: ErrorCodeInsufficientConfirmation, wantOK: true},
-		{name: "hyphen case insufficient confirmation", raw: "insufficient-confirmation", want: ErrorCodeInsufficientConfirmation, wantOK: true},
+		{name: "timeout", raw: "timeout", want: ErrorCodeTimeout, wantOK: true},
+		{name: "insufficient confirmation", raw: "insufficient_confirmation", want: ErrorCodeInsufficientConfirmation, wantOK: true},
+		{name: "hyphen case normalized", raw: "insufficient-confirmation", want: ErrorCodeInsufficientConfirmation, wantOK: true},
+		{name: "credentials", raw: "credentials", want: ErrorCodeCredentials, wantOK: true},
+		{name: "configuration", raw: "configuration", want: ErrorCodeConfiguration, wantOK: true},
 		{name: "unknown error code", raw: "mystery", wantOK: false},
 	}
 
@@ -62,27 +88,5 @@ func TestParseErrorCode(t *testing.T) {
 				t.Fatalf("got = %q, want %q", got, tt.want)
 			}
 		})
-	}
-}
-
-func TestLegacyFindingType(t *testing.T) {
-	t.Parallel()
-
-	if got := LegacyFindingType(FindingTypeCredentialValid); got != "credential-valid" {
-		t.Fatalf("credential legacy = %q, want %q", got, "credential-valid")
-	}
-	if got := LegacyFindingType(FindingTypeUnauthorizedAccess); got != "unauthorized-access" {
-		t.Fatalf("unauthorized legacy = %q, want %q", got, "unauthorized-access")
-	}
-}
-
-func TestLegacyErrorCode(t *testing.T) {
-	t.Parallel()
-
-	if got := LegacyErrorCode(ErrorCodeInsufficientConfirmation); got != "insufficient-confirmation" {
-		t.Fatalf("insufficient confirmation legacy = %q, want %q", got, "insufficient-confirmation")
-	}
-	if got := LegacyErrorCode(ErrorCodeTimeout); got != "timeout" {
-		t.Fatalf("timeout legacy = %q, want %q", got, "timeout")
 	}
 }

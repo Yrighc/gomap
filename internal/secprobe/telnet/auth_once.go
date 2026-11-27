@@ -5,11 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
-	"strconv"
 	"strings"
-	"time"
 
+	"github.com/yrighc/gomap/internal/secprobe/netutil"
 	registrybridge "github.com/yrighc/gomap/pkg/secprobe/registry"
 	"github.com/yrighc/gomap/pkg/secprobe/result"
 	"github.com/yrighc/gomap/pkg/secprobe/strategy"
@@ -46,35 +46,31 @@ func (a Authenticator) AuthenticateOnce(ctx context.Context, target strategy.Tar
 }
 
 func loginWithAuth(ctx context.Context, target strategy.Target, cred strategy.Credential) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	timeout := timeoutFromContext(ctx)
-	dialer := &net.Dialer{Timeout: timeout}
-	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(target.IP, strconv.Itoa(target.Port)))
+	cc, err := netutil.DialTCP(ctx, netutil.TargetAddr(target))
 	if err != nil {
 		return err
 	}
-	defer func() { _ = conn.Close() }()
-	if timeout > 0 {
-		_ = conn.SetDeadline(time.Now().Add(timeout))
-	}
-	reader := bufio.NewReader(conn)
+	defer func() { _ = cc.Close() }()
+
+	reader := bufio.NewReader(cc)
 	if _, err := reader.ReadString(':'); err != nil {
-		return err
+		return netutil.ContextError(ctx, err)
 	}
-	if _, err := fmt.Fprintf(conn, "%s\n", cred.Username); err != nil {
-		return err
+	if _, err := fmt.Fprintf(cc, "%s\n", cred.Username); err != nil {
+		return netutil.ContextError(ctx, err)
 	}
 	if _, err := reader.ReadString(':'); err != nil {
-		return err
+		return netutil.ContextError(ctx, err)
 	}
-	if _, err := fmt.Fprintf(conn, "%s\n", cred.Password); err != nil {
-		return err
+	if _, err := fmt.Fprintf(cc, "%s\n", cred.Password); err != nil {
+		return netutil.ContextError(ctx, err)
 	}
 	line, err := reader.ReadString('\n')
 	if err != nil {
-		return err
+		return netutil.ContextError(ctx, err)
 	}
 	if !strings.Contains(line, "Welcome") {
 		return errTelnetAuthFailed
@@ -89,26 +85,19 @@ func classifyTelnetFailure(err error) result.ErrorCode {
 	if errors.Is(err, errTelnetAuthFailed) {
 		return result.ErrorCodeAuthentication
 	}
+	if code, ok := netutil.ClassifyContextError(err); ok {
+		return code
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return result.ErrorCodeConnection
+	}
 	text := strings.ToLower(err.Error())
 	switch {
-	case errors.Is(err, context.Canceled), strings.Contains(text, "context canceled"):
-		return result.ErrorCodeCanceled
-	case errors.Is(err, context.DeadlineExceeded), strings.Contains(text, "deadline exceeded"), strings.Contains(text, "timeout"), strings.Contains(text, "timed out"):
-		return result.ErrorCodeTimeout
 	case strings.Contains(text, "auth"), strings.Contains(text, "login"), strings.Contains(text, "password"):
 		return result.ErrorCodeAuthentication
-	case strings.Contains(text, "dial"), strings.Contains(text, "connect"), strings.Contains(text, "connection"), strings.Contains(text, "refused"), strings.Contains(text, "reset by peer"), strings.Contains(text, "no route"):
+	case strings.Contains(text, "dial"), strings.Contains(text, "connect"), strings.Contains(text, "connection"), strings.Contains(text, "refused"), strings.Contains(text, "reset by peer"), strings.Contains(text, "no route"), strings.Contains(text, "broken pipe"), strings.Contains(text, "eof"):
 		return result.ErrorCodeConnection
 	default:
 		return result.ErrorCodeInsufficientConfirmation
 	}
-}
-
-func timeoutFromContext(ctx context.Context) time.Duration {
-	if deadline, ok := ctx.Deadline(); ok {
-		if timeout := time.Until(deadline); timeout > 0 {
-			return timeout
-		}
-	}
-	return 0
 }

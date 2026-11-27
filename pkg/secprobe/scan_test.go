@@ -237,8 +237,11 @@ func TestScanKeepsSupportedAndUnsupportedServicesInOneStructuredResult(t *testin
 	defer restore()
 
 	got := Scan(context.Background(), ScanRequest{
-		Target:     "demo.local",
-		ResolvedIP: "192.0.2.30",
+		Target:               "demo.local",
+		ResolvedIP:           "192.0.2.30",
+		Concurrency:          6,
+		PerTargetConcurrency: 2,
+		Timeout:              time.Second,
 		Services: []ScanService{
 			{Port: 22, Service: "ssh"},
 			{Port: 9999, Service: "mystery"},
@@ -257,7 +260,36 @@ func TestScanKeepsSupportedAndUnsupportedServicesInOneStructuredResult(t *testin
 	if got.Results[0].Service != "ssh" || !got.Results[0].Success {
 		t.Fatalf("expected supported service result first, got %+v", got.Results[0])
 	}
-	if got.Results[1].Service != "mystery" || got.Results[1].Error != "unsupported service \"mystery\" on port 9999" {
-		t.Fatalf("expected unsupported service result to be preserved, got %+v", got.Results[1])
+	if got.Results[1].Service != "mystery" || got.Results[1].Status != StatusSkipped || got.Results[1].Error != "unsupported service \"mystery\" on port 9999" {
+		t.Fatalf("expected unsupported service result skipped, got %+v", got.Results[1])
+	}
+}
+
+func TestScanForwardsAndValidatesPerTargetConcurrency(t *testing.T) {
+	bad := Scan(context.Background(), ScanRequest{
+		Target:               "demo.local",
+		PerTargetConcurrency: -1,
+		Services:             []ScanService{{Port: 22, Service: "ssh"}},
+	})
+	if bad.Error == "" {
+		t.Fatalf("expected error on negative PerTargetConcurrency, got %+v", bad)
+	}
+
+	var capturedOpts CredentialProbeOptions
+	restore := stubScanRunner(func(_ context.Context, _ []SecurityCandidate, opts CredentialProbeOptions) RunResult {
+		capturedOpts = opts
+		return RunResult{}
+	})
+	defer restore()
+
+	Scan(context.Background(), ScanRequest{
+		Target:               "demo.local",
+		Concurrency:          12,
+		PerTargetConcurrency: 4,
+		Timeout:              2 * time.Second,
+		Services:             []ScanService{{Port: 22, Service: "ssh"}},
+	})
+	if capturedOpts.Concurrency != 12 || capturedOpts.PerTargetConcurrency != 4 {
+		t.Fatalf("expected concurrency options forwarded, got %+v", capturedOpts)
 	}
 }

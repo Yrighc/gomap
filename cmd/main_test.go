@@ -118,6 +118,7 @@ func TestPortWithWeakWrapsAssetAndSecurityResults(t *testing.T) {
 			"-weak",
 			"-weak-protocols", "postgresql",
 			"-weak-concurrency", "7",
+			"-weak-per-target", "3",
 			"-weak-stop-on-success=false",
 			"-weak-enable-unauth",
 			"-weak-enable-enrichment",
@@ -152,6 +153,9 @@ func TestPortWithWeakWrapsAssetAndSecurityResults(t *testing.T) {
 	if gotWeakOpts.Concurrency != 7 {
 		t.Fatalf("expected weak concurrency 7, got %d", gotWeakOpts.Concurrency)
 	}
+	if gotWeakOpts.PerTargetConcurrency != 3 {
+		t.Fatalf("expected weak per-target concurrency 3, got %d", gotWeakOpts.PerTargetConcurrency)
+	}
 	if gotWeakOpts.Timeout != 2*time.Second {
 		t.Fatalf("expected timeout 2s, got %s", gotWeakOpts.Timeout)
 	}
@@ -166,7 +170,16 @@ func TestPortWithWeakWrapsAssetAndSecurityResults(t *testing.T) {
 	}
 }
 
-func TestPortWithWeakOutputOmitsInternalStateFields(t *testing.T) {
+func TestPortWithWeakRejectsNegativePerTargetConcurrency(t *testing.T) {
+	stdout, stderr, exitCode := capturePortRun(t, func() {
+		runPort([]string{"-target", "demo", "-ports", "22", "-weak", "-weak-per-target", "-1"})
+	})
+	if exitCode != 1 || stdout != "" || !strings.Contains(stderr, "weak-per-target 参数无效") {
+		t.Fatalf("expected rejection for negative weak-per-target, code=%d stdout=%q stderr=%q", exitCode, stdout, stderr)
+	}
+}
+
+func TestPortWithWeakOutputUsesNewResultModelWithoutLegacyFields(t *testing.T) {
 	security := &secprobe.RunResult{
 		Meta: secprobe.SecurityMeta{Candidates: 1, Attempted: 1, Succeeded: 1},
 		Results: []secprobe.SecurityResult{{
@@ -174,6 +187,7 @@ func TestPortWithWeakOutputOmitsInternalStateFields(t *testing.T) {
 			Service:     "redis",
 			ProbeKind:   secprobe.ProbeKindUnauthorized,
 			FindingType: secprobe.FindingTypeUnauthorizedAccess,
+			Status:      secprobe.StatusMatched,
 			Success:     true,
 			Evidence:    "INFO returned redis_version without authentication",
 		}},
@@ -183,22 +197,24 @@ func TestPortWithWeakOutputOmitsInternalStateFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal security result: %v", err)
 	}
-
+	if !bytes.Contains(raw, []byte(`"Status":"matched"`)) || !bytes.Contains(raw, []byte(`"ErrorCode":""`)) {
+		t.Fatalf("expected new Status/ErrorCode fields, got %s", string(raw))
+	}
 	for _, field := range []string{`"Stage"`, `"FailureReason"`, `"Capabilities"`} {
 		if bytes.Contains(raw, []byte(field)) {
-			t.Fatalf("expected %s to stay internal, got %s", field, string(raw))
+			t.Fatalf("expected legacy field %s omitted, got %s", field, string(raw))
 		}
 	}
 }
 
 func TestBuildPortWeakProbeOptions(t *testing.T) {
-	opts := buildPortWeakProbeOptions("ssh, redis", 7, 3*time.Second, false, false, false)
+	opts := buildPortWeakProbeOptions("ssh, redis", 7, 3, 3*time.Second, false, false, false)
 
 	if got, want := opts.Protocols, []string{"ssh", "redis"}; len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("expected protocols %v, got %v", want, got)
 	}
-	if opts.Concurrency != 7 {
-		t.Fatalf("expected concurrency 7, got %d", opts.Concurrency)
+	if opts.Concurrency != 7 || opts.PerTargetConcurrency != 3 {
+		t.Fatalf("expected concurrency=7 perTarget=3, got %+v", opts)
 	}
 	if opts.Timeout != 3*time.Second {
 		t.Fatalf("expected timeout 3s, got %s", opts.Timeout)
@@ -209,7 +225,7 @@ func TestBuildPortWeakProbeOptions(t *testing.T) {
 }
 
 func TestBuildPortWeakProbeOptionsForwardsUnauthorizedAndEnrichment(t *testing.T) {
-	opts := buildPortWeakProbeOptions("mongodb", 5, 4*time.Second, true, true, true)
+	opts := buildPortWeakProbeOptions("mongodb", 5, 0, 4*time.Second, true, true, true)
 
 	if !opts.EnableUnauthorized {
 		t.Fatal("expected unauthorized probing enabled")
@@ -1253,6 +1269,137 @@ func TestRunWeakVerboseLogsMatchedFindingsToStderr(t *testing.T) {
 	if !strings.Contains(stderr, "发现弱口令命中 target=demo resolved_ip=127.0.0.1 service=redis port=6379 用户名=default 密码=default") {
 		t.Fatalf("expected stderr to include localized weak hit log, got %s", stderr)
 	}
+	if !strings.Contains(stderr, "弱口令探测完成：候选=1 已尝试=1 命中=1 失败=0 跳过=0") {
+		t.Fatalf("expected stderr to include weak summary line, got %s", stderr)
+	}
+}
+
+func TestRunWeakForwardsPerTargetConcurrencyAndRejectsNegative(t *testing.T) {
+	scanner := &stubWeakScanner{
+		batch: &assetprobe.BatchScanResult{
+			Results: []assetprobe.TargetScanResult{{
+				Target: "demo",
+				Result: &assetprobe.ScanResult{
+					Target:   "demo",
+					Protocol: assetprobe.ProtocolTCP,
+					Ports:    []assetprobe.PortResult{{Port: 22, Open: true, Service: "ssh"}},
+				},
+			}},
+		},
+	}
+	restoreScanner := stubWeakScannerFactory(scanner)
+	defer restoreScanner()
+
+	oldWeakRunner := runWeakProbe
+	var gotOpts secprobe.CredentialProbeOptions
+	runWeakProbe = func(_ context.Context, _ []secprobe.SecurityCandidate, opts secprobe.CredentialProbeOptions) secprobe.RunResult {
+		gotOpts = opts
+		return secprobe.RunResult{Meta: secprobe.SecurityMeta{Candidates: 1}}
+	}
+	defer func() { runWeakProbe = oldWeakRunner }()
+
+	stdout, stderr := captureWeakRun(t, func() {
+		runWeak([]string{"-target", "demo", "-ports", "22", "-weak-concurrency", "12", "-weak-per-target", "3"})
+	})
+	if stderr != "" || stdout == "" {
+		t.Fatalf("unexpected output: stdout=%q stderr=%q", stdout, stderr)
+	}
+	if gotOpts.Concurrency != 12 || gotOpts.PerTargetConcurrency != 3 {
+		t.Fatalf("expected concurrency=12 perTarget=3, got %+v", gotOpts)
+	}
+
+	stdoutBad, stderrBad := captureWeakRun(t, func() {
+		runWeak([]string{"-target", "demo", "-ports", "22", "-weak-per-target", "-1"})
+	})
+	if stdoutBad != "" || !strings.Contains(stderrBad, "weak-per-target 参数无效") {
+		t.Fatalf("expected rejection for negative weak-per-target, stdout=%q stderr=%q", stdoutBad, stderrBad)
+	}
+}
+
+func TestRunWeakStopsBeforeSecprobeWhenDiscoveryCanceled(t *testing.T) {
+	oldFactory, oldContext := newWeakTargetScanner, newWeakSignalContext
+	defer func() {
+		newWeakTargetScanner, newWeakSignalContext = oldFactory, oldContext
+	}()
+	var signalCtx context.Context
+	var cancel context.CancelFunc
+	newWeakSignalContext = func() (context.Context, context.CancelFunc) {
+		signalCtx, cancel = context.WithCancel(context.Background())
+		return signalCtx, cancel
+	}
+
+	// Inject cancellation deterministically; no process signals (including Windows).
+	oldWeakRunner := runWeakProbe
+	weakCalled := false
+	runWeakProbe = func(context.Context, []secprobe.SecurityCandidate, secprobe.CredentialProbeOptions) secprobe.RunResult {
+		weakCalled = true
+		return secprobe.RunResult{}
+	}
+	defer func() { runWeakProbe = oldWeakRunner }()
+
+	// 1. 验证 signal context 已传递给 ScanTargets
+	var gotScanCtx context.Context
+	newWeakTargetScanner = func(assetprobe.Options) (weakTargetScanner, error) {
+		return weakCtxCaptureScanner{capture: func(ctx context.Context) { gotScanCtx = ctx }}, nil
+	}
+	_, stderr := captureWeakRun(t, func() {
+		runWeak([]string{"-target", "demo", "-ports", "22"})
+	})
+	if stderr != "" {
+		t.Fatalf("unexpected stderr: %s", stderr)
+	}
+	if gotScanCtx == nil || gotScanCtx != signalCtx {
+		t.Fatal("expected injected signal context passed to ScanTargets")
+	}
+	if !weakCalled {
+		t.Fatal("expected runWeakProbe called when not canceled")
+	}
+
+	// 2. 资产发现期间收到 Interrupt 取消 signal context 时，不得启动下一阶段 runWeakProbe
+	weakCalled = false
+	newWeakTargetScanner = func(assetprobe.Options) (weakTargetScanner, error) {
+		return weakCtxCaptureScanner{capture: func(ctx context.Context) {
+			if ctx != signalCtx {
+				t.Fatal("discovery did not receive injected context")
+			}
+			cancel()
+		}}, nil
+	}
+	exitCode := 0
+	stdoutCancel, stderrCancel := captureWeakRun(t, func() {
+		exitWeak = func(code int) {
+			exitCode = code
+			panic(weakExitCode(code))
+		}
+		runWeak([]string{"-target", "demo", "-ports", "22"})
+	})
+	if exitCode != 1 {
+		t.Fatalf("expected nonzero exit on discovery cancellation, got %d", exitCode)
+	}
+	if weakCalled {
+		t.Fatal("expected runWeakProbe NOT to start when signal context canceled during discovery")
+	}
+	if stdoutCancel != "" || !strings.Contains(stderrCancel, "weak scan canceled") {
+		t.Fatalf("expected cancellation message without weak probe output, stdout=%q stderr=%q", stdoutCancel, stderrCancel)
+	}
+}
+
+type weakCtxCaptureScanner struct {
+	capture func(context.Context)
+}
+
+func (s weakCtxCaptureScanner) ScanTargets(ctx context.Context, _ []string, _ assetprobe.ScanCommonOptions) (*assetprobe.BatchScanResult, error) {
+	s.capture(ctx)
+	return &assetprobe.BatchScanResult{
+		Results: []assetprobe.TargetScanResult{{
+			Target: "demo",
+			Result: &assetprobe.ScanResult{
+				Target:   "demo",
+				Protocol: assetprobe.ProtocolTCP,
+				Ports:    []assetprobe.PortResult{{Port: 22, Open: true, Service: "ssh"}},
+			},
+		}},
+	}, nil
 }
 
 func TestRunWeakRejectsInvalidPortRangeWithoutPanic(t *testing.T) {

@@ -242,8 +242,9 @@ gomap weak -target example.com -ports 6379,27017,11211,2181 -enable-unauth -enab
 - `-ips`: 多目标输入，逗号分隔，支持 IP/域名/CIDR
 - `-ports`: 探测端口范围，默认 `21,22,23,3306,5432,6379`
 - `-protocols`: 限定 secprobe 协议，逗号分隔，例如 `ssh,redis,mssql,rdp,vnc,smb,smtp,amqp,oracle,snmp`
-- `-timeout`: 资产发现与 secprobe 共用超时秒数
-- `-weak-concurrency`: secprobe 并发数
+- `-timeout`: 资产发现与 secprobe 单次操作超时秒数（同时作用于资产发现与弱口令单次探测）
+- `-weak-concurrency`: secprobe 全局在途操作并发数（默认 `10`）
+- `-weak-per-target`: secprobe 单目标服务凭据并发数（默认 `0` 表示按协议策略 `high=1 / medium=3 / low=10`，正数显式覆盖）
 - `-up`: 内联凭证，格式 `admin : admin,root : root`
 - `-upf`: 凭证文件，一行一个 `username : password`
 - `-stop-on-success`: 单目标命中后停止继续尝试
@@ -257,50 +258,22 @@ gomap weak -target example.com -ports 6379,27017,11211,2181 -enable-unauth -enab
 - `snmp` 第一版按 `v2c community` 接入，内置字典使用兼容现有解析器的 `: community` 行格式
 - `weak` 子命令当前发现阶段固定使用 `TCP`，上述 `snmp` 能力不等价于已覆盖常规 `UDP/161` SNMP 发现
 - `-enable-enrichment` 仅对成功 finding 生效，补采失败不会改变主 finding 成败
-- `v1.3` 已增强内部执行状态与失败分类，但 CLI / JSON 仍保持兼容，不额外暴露 `Stage`、`FailureReason`、`Capabilities` 等内部字段
-- `v1.3` 继续保持默认保守策略，不新增额外显示控制参数
+- 凭据并发由共享 `pkg/secprobe/engine` 统一调度，全局受 `-weak-concurrency`（`Concurrency`）限制，单目标服务（`地址+端口+协议`）受 `-weak-per-target`（`PerTargetConcurrency`）或协议策略风险默认额度限制；`ssh`/`smb`（`high`）默认 `1`
+- 输出结果直接包含结构化 `Status`（`completed` / `matched` / `interrupted` / `canceled` / `skipped`）与 `ErrorCode`（`authentication` / `connection` / `timeout` / `canceled` / `insufficient_confirmation` / `credentials` / `configuration`），已移除旧版整批 `Prober` 兼容路径与隐藏内部状态字段
+- 协议扩展约束、接入步骤与结果语义请参考 [docs/secprobe-protocol-extension-guide.md](docs/secprobe-protocol-extension-guide.md)
+- 三方库调用与原子 provider 迁移说明请参考 [docs/secprobe-third-party-migration-guide.md](docs/secprobe-third-party-migration-guide.md)
 
-### 5.4.1 secprobe v1.4 扩展模式说明
+### 5.4.1 secprobe 统一原子调度架构
 
-- `secprobe` 当前采用“代码驱动协议执行 + metadata 驱动静态声明”的扩展模式，主链路为 `metadata -> planner -> engine -> provider`。
-- 弱口令候选生成已进一步收口为 `metadata.dictionary -> credential profile -> generator -> engine`，默认不再把“前 N 条口令”当成隐藏扫描档位。
-- 协议握手、认证、未授权确认、补采等交互逻辑继续落在协议实现代码中；协议名、别名、默认端口、能力、默认用户、共享密码源与模板引用等静态信息集中收敛在 `app/secprobe/protocols/*.yaml`。
-- 内置弱口令默认只维护一份共享密码池 `app/secprobe/dicts/passwords/global.txt`；当前密码项参考 fscan `DefaultPasswords` 扩充，协议差异通过 `default_users`、`extra_passwords`、`default_pairs` 表达。
-- 新增协议不建议只改配置文件；仅补 metadata / 字典 / 模板并不能让协议自动可用，新增协议至少需要补充 `internal/secprobe/<protocol>/` 下的 atomic provider，并完成默认 registry 注册。
-- `memcached` 与 `zookeeper` 第一版按 `unauthorized` 协议接入，使用只读确认动作，不依赖凭证字典。
-- `memcached` / `zookeeper` 默认端口不在 `weak` 的默认端口列表中，使用时需要显式通过 `-ports` 指定。
-- 当前公开 `Run` / `RunWithRegistry` / `Scan` 主链路固定使用 `default` 档位；内部虽然已有 `fast/default/full` 抽象，但尚未作为 public 参数开放。
-- 自定义默认字典目录入口已移除；三方调用方如需完全指定候选，请通过 `Credentials`、`-up` 或 `-upf` 显式传入。
-- `activemq` 第一版按原子 `credential` 协议接入，使用 STOMP 单次认证模型。
-- `zabbix`、`neo4j` 第一版按 HTTP/API 登录型 `credential` 接入，复用 `internal/secprobe/httpauth`。
-- `httpauth` 是 provider 层 HTTP 传输复用助手，不是新的 capability，也不是 YAML DSL。
-- `rsync` 本轮只完成边界评估，不并入当前实现批次。
+- `secprobe` 采用“代码驱动原子协议执行 + metadata 驱动静态声明 + 共享 engine 统一调度”的模式，主链路为 `metadata -> planner -> engine -> atomic provider`。
+- 弱口令候选生成收口为 `metadata.dictionary -> credential profile -> generator -> engine`，在候选进入活跃执行阶段时按需加载字典。
+- 协议握手、认证、未授权确认、补采等交互逻辑落在协议实现代码中；协议名、别名、默认端口、能力、默认用户、风险标签（`lockout_risk`）与共享密码源集中声明在 `app/secprobe/protocols/*.yaml`。
+- 全局在途操作受 `Concurrency` 限制，目标服务（`地址+端口+协议`）受 `PerTargetConcurrency` 或协议策略默认额度（`high=1`、`medium=3`、`low=10`）限制。
+- 所有内置与三方协议均通过 `RegisterAtomicCredential(...)` / `RegisterAtomicUnauthorized(...)` 注册，统一响应 context deadline / cancel 并回收连接资源；旧整批 `Prober` 接口与兼容转换层已移除。
+- `memcached` 使用 `simple template` 执行器，`zookeeper`、`redis`、`mongodb` 的未授权确认使用 code-backed `CheckUnauthorizedOnce` 原子实现。
+- 内置弱口令默认只维护一份共享密码池 `app/secprobe/dicts/passwords/global.txt`，通过 `Credentials`、`-up` 或 `-upf` 可显式指定凭据。
 - 协议扩展约束、接入步骤与结果语义请参考 [docs/secprobe-protocol-extension-guide.md](docs/secprobe-protocol-extension-guide.md)。
-- 三方库调用与历史扩展升级方式请参考 [docs/secprobe-third-party-migration-guide.md](docs/secprobe-third-party-migration-guide.md)。
-
-### 5.4.2 secprobe engine phase 1
-
-- 协议元数据开始从硬编码 catalog 条目逐步收敛到 `app/secprobe/protocols/*.yaml`
-- `Run` / `RunWithRegistry` 会先把协议元数据与运行时参数编译成 `Plan`，再交给统一 engine 执行
-- 当前所有内置 `credential` 协议都已通过 atomic `AuthenticateOnce` 执行，默认 registry 不再直接依赖对应的 legacy credential core prober
-- builtin `credential` 能力仅通过 `lookupAtomicCredential(...)` / capability 路径表达，不再经由默认 registry 的 `Lookup(..., ProbeKindCredential)` 暴露成 batch prober
-- `credential` loop、`stop-on-success` 与 terminal-error 判定统一由 `pkg/secprobe/engine` 控制
-- 新增的 `imap` / `pop3` / `ldap` / `kafka` 已按同一模型接入：metadata 声明协议事实，provider 只做单次认证，registry 负责默认装配
-- `imap` / `pop3` / `ldap` 额外覆盖了显式 TLS 端口语义；`kafka` 第一版聚焦 `SASL/PLAIN` 用户名密码认证，支持 `9092` 明文与 `9093` TLS 常见部署
-- public-prober compatibility 仍暂时保留给外部扩展注册，以及当前仍需 code-backed 的 `zookeeper unauthorized` 默认路径
-- phase 2 已将历史内置协议目录迁移到 `app/secprobe/protocols/*.yaml`，保持既有 public API 与结果契约
-
-### 5.4.3 secprobe engine phase 4
-
-- `memcached` 的未授权确认已改为 declarative simple-template executor 执行
-- 当前模板执行器严格收边为：一个 transport、一次请求、一次响应读取、基于 matcher 的确认
-- `zookeeper` 仍保持 code-backed 路径，因为它依赖真实 session client，不属于简单 request/response 协议
-
-### 5.4.4 secprobe engine phase 5
-
-- 内置协议当前通过 metadata + provider registration 决定是否可执行，而不是依赖隐式 legacy core-prober 存在性
-- public `Registry.Register(...)` 兼容能力仍然保留，但已经被显式收口到 public-prober adapter 路径
-- builtin 默认热路径已经稳定为 `planner -> engine -> provider`，兼容逻辑不再混在默认执行主链路中
+- 三方库调用与原子 provider 接入方式请参考 [docs/secprobe-third-party-migration-guide.md](docs/secprobe-third-party-migration-guide.md)。
 
 ### 5.5 端口扫描后附加弱口令探测
 
@@ -334,7 +307,8 @@ gomap port -target example.com -ports 6379,27017,11211,2181 -weak -weak-enable-u
 - `-csv-mode`: CSV 写入模式，`append|overwrite`（默认 `append`）
 - `-weak`: `port` 模式下附加协议账号口令探测
 - `-weak-protocols`: `port` 模式下仅探测指定协议，逗号分隔
-- `-weak-concurrency`: `port` 模式下 secprobe 并发数
+- `-weak-concurrency`: `port` 模式下 secprobe 全局在途操作并发数
+- `-weak-per-target`: `port` 模式下 secprobe 单目标服务凭据并发数（0=按协议策略）
 - `-weak-stop-on-success`: `port` 模式下单目标命中后停止继续尝试
 - `-weak-enable-unauth`: `port -weak` 模式下启用未授权访问探测
 - `-weak-enable-enrichment`: `port -weak` 模式下对成功 finding 追加详情补采
@@ -525,11 +499,13 @@ if err != nil {
 security := secprobe.Run(
     context.Background(),
     secprobe.BuildCandidates(scanResult, secprobe.CredentialProbeOptions{}),
-    secprobe.CredentialProbeOptions{},
+    secprobe.CredentialProbeOptions{
+        Concurrency:          10,
+        PerTargetConcurrency: 3,
+    },
 )
 
-// v1.3 新增的 Stage / FailureReason / Capabilities 仅用于内部执行与测试，
-// 这里继续通过 ToJSON 输出兼容的公开结果结构。
+// 结果直接包含结构化 Status 与 ErrorCode 字段，通过 ToJSON 即可序列化输出。
 out, _ := security.ToJSON(true)
 fmt.Println(string(out))
 ```

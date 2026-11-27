@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/yrighc/gomap/internal/secprobe/netutil"
 	registrybridge "github.com/yrighc/gomap/pkg/secprobe/registry"
 	"github.com/yrighc/gomap/pkg/secprobe/result"
 	"github.com/yrighc/gomap/pkg/secprobe/strategy"
@@ -23,9 +24,6 @@ var (
 	errElasticsearchAuthenticationFailed = errors.New("elasticsearch authentication failed")
 	errElasticsearchConfirmMissingUser   = errors.New("authenticate response missing username")
 	doHTTP                               = func(req *http.Request, client *http.Client) (*http.Response, error) {
-		if client == nil {
-			client = http.DefaultClient
-		}
 		return client.Do(req)
 	}
 )
@@ -80,7 +78,7 @@ func authenticateOnce(ctx context.Context, target strategy.Target, cred strategy
 
 	// 如果看起来只是证书校验失败，则在 HTTPS 上放宽校验重试一次，
 	// 尽量继续使用安全传输，而不是立刻降级到明文 HTTP。
-	if shouldRetryHTTPSInsecure(err) {
+	if ctx.Err() == nil && shouldRetryHTTPSInsecure(err) {
 		resp, retryErr := doAuthenticateRequest(ctx, buildAuthenticateURL(target, "https"), cred, withInsecureTLS())
 		if retryErr == nil {
 			return interpretAuthenticateResponse(resp, cred)
@@ -90,15 +88,15 @@ func authenticateOnce(ctx context.Context, target strategy.Target, cred strategy
 
 	// 只有在出现“HTTPS 实际打到了纯 HTTP 端口”这种明确信号时才降级到 HTTP，
 	// 普通 TLS 握手失败仍然按连接问题处理，避免过度放宽。
-	if shouldFallbackToHTTP(err) {
+	if ctx.Err() == nil && shouldFallbackToHTTP(err) {
 		resp, fallbackErr := doAuthenticateRequest(ctx, buildAuthenticateURL(target, "http"), cred)
 		if fallbackErr == nil {
 			return interpretAuthenticateResponse(resp, cred)
 		}
-		return registrybridge.Attempt{}, fallbackErr
+		return registrybridge.Attempt{}, netutil.ContextError(ctx, fallbackErr)
 	}
 
-	return registrybridge.Attempt{}, err
+	return registrybridge.Attempt{}, netutil.ContextError(ctx, err)
 }
 
 func buildAuthenticateURL(target strategy.Target, scheme string) string {
@@ -130,15 +128,15 @@ func classifyElasticsearchCredentialFailure(err error) result.ErrorCode {
 		return result.ErrorCodeInsufficientConfirmation
 	}
 
+	if code, ok := netutil.ClassifyContextError(err); ok {
+		return code
+	}
+
 	text := strings.ToLower(err.Error())
 	switch {
-	case errors.Is(err, context.Canceled), strings.Contains(text, "context canceled"):
-		return result.ErrorCodeCanceled
-	case errors.Is(err, context.DeadlineExceeded), strings.Contains(text, "deadline exceeded"), strings.Contains(text, "timeout"), strings.Contains(text, "timed out"):
-		return result.ErrorCodeTimeout
 	case strings.Contains(text, "401"), strings.Contains(text, "unauthorized"), strings.Contains(text, "authentication"), strings.Contains(text, "security_exception"):
 		return result.ErrorCodeAuthentication
-	case strings.Contains(text, "dial"), strings.Contains(text, "connect"), strings.Contains(text, "connection"), strings.Contains(text, "refused"), strings.Contains(text, "reset by peer"), strings.Contains(text, "no route"), strings.Contains(text, "tls"):
+	case strings.Contains(text, "dial"), strings.Contains(text, "connect"), strings.Contains(text, "connection"), strings.Contains(text, "refused"), strings.Contains(text, "reset by peer"), strings.Contains(text, "no route"), strings.Contains(text, "broken pipe"), strings.Contains(text, "eof"), strings.Contains(text, "tls"):
 		return result.ErrorCodeConnection
 	default:
 		return result.ErrorCodeInsufficientConfirmation
@@ -162,11 +160,18 @@ func doAuthenticateRequest(ctx context.Context, rawURL string, cred strategy.Cre
 		opt(&cfg)
 	}
 
-	client := http.DefaultClient
-	if cfg.transport != nil {
-		client = &http.Client{
-			Transport: cfg.transport,
+	transport, ok := cfg.transport.(*http.Transport)
+	if !ok || transport == nil {
+		transport = &http.Transport{
+			DisableKeepAlives: true,
 		}
+	} else {
+		transport.DisableKeepAlives = true
+	}
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: transport,
 	}
 	return doHTTP(req, client)
 }

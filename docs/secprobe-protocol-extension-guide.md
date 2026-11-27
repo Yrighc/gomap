@@ -160,12 +160,12 @@
 
 `pkg/secprobe/default_registry.go`
 
-当前推荐装配方式是：
+当前统一装配方式是：
 
 - `RegisterAtomicCredential(...)`
 - `RegisterAtomicUnauthorized(...)`
 
-而不是优先注册 legacy public prober。
+旧整批 `Registry.Register(Prober)` 接口已移除。
 
 原则：
 
@@ -601,29 +601,14 @@ provider 单测至少要覆盖：
 - 想改层级交集，改 `tiers.go`
 - 不要把这些逻辑塞回 provider
 
-## 9. legacy public prober 的位置
+## 9. 原子接口约束（无整批 Prober 兼容层）
 
-public `Registry.Register(...)` 当前仍然保留，但定位已经变化。
+`secprobe` 已移除旧版整批 `Registry.Register(Prober)` 与 `Lookup(...)` 接口。所有内置及外部扩展均通过：
 
-它现在的角色是：
+- `RegisterAtomicCredential(...)`
+- `RegisterAtomicUnauthorized(...)`
 
-- 历史兼容层
-- 三方旧扩展过渡层
-- 个别仍需兼容的 code-backed 路径桥接层
-
-它不再是当前推荐的 builtin 扩展模型。
-
-这点尤其重要：
-
-- 不要再把“能通过 `Lookup(..., ProbeKindCredential)` 找到 batch prober”当成协议是否支持 builtin credential 的唯一判断信号
-
-当前 builtin 协议很多已经走：
-
-- metadata + atomic provider
-
-而不是：
-
-- legacy core/public prober 暴露
+注册，并由共享 `pkg/secprobe/engine` 统一管理全局并发 `Concurrency`、目标服务额度 `PerTargetConcurrency`、字典游标、停止条件与超时取消回收。
 
 ## 10. simple unauthorized template 的使用边界
 
@@ -667,57 +652,35 @@ public `Registry.Register(...)` 当前仍然保留，但定位已经变化。
 
 协议扩展必须遵守统一结果语义。即使 CLI / JSON 当前没有把所有内部字段都直接对外暴露，扩展实现仍应保持内部语义稳定、可推断、可测试。
 
-### 11.1 Success 语义
+### 11.1 Success 与 Status 语义
 
-- `Success=true` 只用于已经真实确认命中的结果
-- `credential` 命中应落到 `credential-valid`
-- `unauthorized` 命中应落到 `unauthorized-access`
-- 不能把“端口开着”“像这个协议”“握手通了”直接算命中
+- `Success=true` 仅表示存在已确认命中，与 `Status` 分开：
+  - `credential` 命中应落到 `credential_valid`
+  - `unauthorized` 命中应落到 `unauthorized_access`
+  - 不能把“端口开着”“像这个协议”“握手通了”直接算命中
+- `Status` 直接表达候选执行结果：
+  - `completed`：所需检查正常完成（含全部凭据拒绝完成，不产生执行错误）
+  - `matched`：按命中策略提前结束（未授权命中或 `StopOnSuccess=true` 命中）
+  - `interrupted`：连接、协议、单次超时、凭据加载或配置错误导致无法完成
+  - `canceled`：调用方取消或父 `context` 到期
+  - `skipped`：协议不支持或能力未启用
 
-### 11.2 Stage 语义
+### 11.2 ErrorCode 语义
 
-- `matched`
-  - 命中协议路由，但还没形成有效尝试
-- `attempted`
-  - 已实际发起一次探测，但未确认成功
-- `confirmed`
-  - 已通过真实协议交互确认命中
-- `enriched`
-  - 在成功结果基础上追加了新的补采数据
-
-约束：
-
-- 不支持协议时可以直接跳过
-- enrichment 没有产生新数据时，不应强行改成 `enriched`
-
-### 11.3 SkipReason 语义
-
-跳过原因应尽量落在统一分类：
-
-- `unsupported-protocol`
-- `probe-disabled`
-- `no-credentials`
-
-约束：
-
-- `SkipReason` 用于没有进入有效探测或前置条件不足的场景
-- 已经做了真实协议交互后失败，不要再写成 skip
-
-### 11.4 FailureReason 语义
-
-探测失败时，尽量归入统一失败分类：
+未完成或外部取消时使用标准 `ErrorCode`：
 
 - `connection`
-- `authentication`
+- `authentication`（仅凭据拒绝；未授权目标要求认证应留空代表正常阴性未命中）
 - `timeout`
 - `canceled`
-- `insufficient-confirmation`
+- `insufficient_confirmation`
+- `credentials`
+- `configuration`
 
 约束：
 
-- 无法精确识别时，宁可归到 `insufficient-confirmation`
-- 不要因为错误分类不确定就误报成功
-- 成功结果不应残留失败原因
+- 无法精确识别时归入 `insufficient_confirmation`，不要误报成功
+- 正常命中或正常阴性完成不残留 `Error`/`ErrorCode`
 
 ### 11.5 Evidence 语义
 
@@ -781,7 +744,7 @@ public `Registry.Register(...)` 当前仍然保留，但定位已经变化。
 - 为了少写代码，把协议扩展强行改成纯 YAML 执行
 - 在 `pkg/secprobe/run.go` 里继续追加协议特判
 - 在 provider 里自己重写 loop、stop 或 retry
-- 把 legacy public prober 当成推荐新模型继续扩
+- 在扩展中绕开共享 `engine` 自建嵌套并发池或逐密码 goroutine
 - 只根据 banner、端口或弱特征直接判定未授权成功
 - 把复杂会话协议硬塞进 simple template executor
 - 让 enrichment 改写主 finding 的确认语义

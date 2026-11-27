@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	gredis "github.com/redis/go-redis/v9"
+	"github.com/redis/go-redis/v9/maintnotifications"
 	"github.com/yrighc/gomap/internal/secprobe/core"
 )
 
@@ -22,12 +23,15 @@ func Enrich(ctx context.Context, result core.SecurityResult, opts core.Credentia
 	}
 
 	client := gredis.NewClient(&gredis.Options{
-		Addr:         net.JoinHostPort(host, strconv.Itoa(result.Port)),
-		Username:     result.Username,
-		Password:     result.Password,
-		DialTimeout:  opts.Timeout,
-		ReadTimeout:  opts.Timeout,
-		WriteTimeout: opts.Timeout,
+		Addr:                     net.JoinHostPort(host, strconv.Itoa(result.Port)),
+		Username:                 result.Username,
+		Password:                 result.Password,
+		DialTimeout:              opts.Timeout,
+		ReadTimeout:              opts.Timeout,
+		WriteTimeout:             opts.Timeout,
+		MaxRetries:               -1,
+		PoolSize:                 1,
+		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
 	})
 	defer func() { _ = client.Close() }()
 

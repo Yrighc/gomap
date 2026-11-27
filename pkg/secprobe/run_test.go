@@ -4,33 +4,28 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/yrighc/gomap/internal/secprobe/core"
 	"github.com/yrighc/gomap/internal/secprobe/testutil"
 	registrybridge "github.com/yrighc/gomap/pkg/secprobe/registry"
 	"github.com/yrighc/gomap/pkg/secprobe/result"
 	"github.com/yrighc/gomap/pkg/secprobe/strategy"
 )
 
-func TestRunWithRegistryRoutesCandidateToUnauthorizedProber(t *testing.T) {
+func TestRunWithRegistryRoutesCandidateToUnauthorizedChecker(t *testing.T) {
 	registry := NewRegistry()
-	registry.Register(&stubKindedProber{
-		name:    "redis-unauth",
-		kind:    ProbeKindUnauthorized,
-		service: "redis",
-		result: SecurityResult{
-			Service:     "redis",
-			ProbeKind:   ProbeKindUnauthorized,
-			FindingType: FindingTypeUnauthorizedAccess,
+	registry.RegisterAtomicUnauthorized("redis", stubAtomicUnauthorizedChecker(func(context.Context, strategy.Target) registrybridge.Attempt {
+		return registrybridge.Attempt{Result: result.Attempt{
 			Success:     true,
 			Evidence:    "INFO returned redis_version",
-		},
-	})
+			FindingType: result.FindingTypeUnauthorizedAccess,
+		}}
+	}))
 
-	result := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
+	out := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
 		Target:     "demo",
 		ResolvedIP: "127.0.0.1",
 		Port:       6379,
@@ -39,10 +34,9 @@ func TestRunWithRegistryRoutesCandidateToUnauthorizedProber(t *testing.T) {
 		EnableUnauthorized: true,
 	})
 
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
+	if len(out.Results) != 1 {
+		t.Fatalf("expected 1 result, got %d", len(out.Results))
 	}
-
 	want := SecurityResult{
 		Target:      "demo",
 		ResolvedIP:  "127.0.0.1",
@@ -50,47 +44,12 @@ func TestRunWithRegistryRoutesCandidateToUnauthorizedProber(t *testing.T) {
 		Service:     "redis",
 		ProbeKind:   ProbeKindUnauthorized,
 		FindingType: FindingTypeUnauthorizedAccess,
+		Status:      StatusMatched,
 		Success:     true,
 		Evidence:    "INFO returned redis_version",
 	}
-	if got := result.Results[0]; !reflect.DeepEqual(got, want) {
+	if got := out.Results[0]; !reflect.DeepEqual(got, want) {
 		t.Fatalf("expected unauthorized result %+v, got %+v", want, got)
-	}
-}
-
-func TestRunWithRegistrySkipsUnauthorizedProbeWhenDisabled(t *testing.T) {
-	registry := NewRegistry()
-	registry.Register(&stubKindedProber{
-		name:    "redis-unauth",
-		kind:    ProbeKindUnauthorized,
-		service: "redis",
-		result: SecurityResult{
-			Service:     "redis",
-			ProbeKind:   ProbeKindUnauthorized,
-			FindingType: FindingTypeUnauthorizedAccess,
-			Success:     true,
-		},
-	})
-
-	result := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       6379,
-		Service:    "redis",
-	}}, CredentialProbeOptions{})
-
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
-	}
-	got := result.Results[0]
-	if got.Error != "unsupported protocol" {
-		t.Fatalf("expected unsupported protocol when unauth disabled, got %+v", got)
-	}
-	if got.ProbeKind != ProbeKindCredential {
-		t.Fatalf("expected public probe kind to keep credential default when unauth disabled, got %+v", got)
-	}
-	if got.FindingType != FindingTypeCredentialValid {
-		t.Fatalf("expected public finding type to keep credential default when unauth disabled, got %+v", got)
 	}
 }
 
@@ -99,13 +58,11 @@ func TestRunWithRegistryCanceledUnauthorizedCandidateUsesUnauthorizedDefaults(t 
 	cancel()
 
 	registry := NewRegistry()
-	registry.Register(&stubKindedProber{
-		name:    "redis-unauth",
-		kind:    ProbeKindUnauthorized,
-		service: "redis",
-	})
+	registry.RegisterAtomicUnauthorized("redis", stubAtomicUnauthorizedChecker(func(context.Context, strategy.Target) registrybridge.Attempt {
+		return registrybridge.Attempt{}
+	}))
 
-	result := RunWithRegistry(ctx, registry, []SecurityCandidate{{
+	out := RunWithRegistry(ctx, registry, []SecurityCandidate{{
 		Target:     "demo",
 		ResolvedIP: "127.0.0.1",
 		Port:       6379,
@@ -114,796 +71,237 @@ func TestRunWithRegistryCanceledUnauthorizedCandidateUsesUnauthorizedDefaults(t 
 		EnableUnauthorized: true,
 	})
 
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
+	if len(out.Results) != 1 {
+		t.Fatalf("expected 1 result, got %d", len(out.Results))
 	}
-	got := result.Results[0]
-	if got.ProbeKind != ProbeKindUnauthorized {
-		t.Fatalf("expected unauthorized probe kind for canceled result, got %+v", got)
-	}
-	if got.FindingType != FindingTypeUnauthorizedAccess {
-		t.Fatalf("expected unauthorized finding type for canceled result, got %+v", got)
-	}
-	if got.Error == "" {
-		t.Fatalf("expected canceled result to carry context error, got %+v", got)
+	got := out.Results[0]
+	if got.ProbeKind != ProbeKindUnauthorized || got.FindingType != FindingTypeUnauthorizedAccess || got.Status != StatusCanceled || got.ErrorCode != ErrorCodeCanceled {
+		t.Fatalf("unexpected canceled unauthorized result: %+v", got)
 	}
 }
 
-func TestRunWithRegistryFallsBackToUnauthorizedWhenCredentialSetupFails(t *testing.T) {
-	registry := NewRegistry()
-	registry.Register(&stubKindedProber{
-		name:    "redis-credential",
-		kind:    ProbeKindCredential,
-		service: "redis",
-	})
-	registry.Register(&stubKindedProber{
-		name:    "redis-unauth",
-		kind:    ProbeKindUnauthorized,
-		service: "redis",
-		result: SecurityResult{
-			Service:     "redis",
-			ProbeKind:   ProbeKindUnauthorized,
-			FindingType: FindingTypeUnauthorizedAccess,
+func TestRunWithRegistryUnauthorizedPrecedenceAndCleanMissFallback(t *testing.T) {
+	// 1. 未授权命中时跳过凭据尝试
+	reg1 := NewRegistry()
+	var credCalls atomic.Int32
+	reg1.RegisterAtomicUnauthorized("redis", stubAtomicUnauthorizedChecker(func(context.Context, strategy.Target) registrybridge.Attempt {
+		return registrybridge.Attempt{Result: result.Attempt{
 			Success:     true,
 			Evidence:    "INFO returned redis_version",
-		},
-	})
+			FindingType: result.FindingTypeUnauthorizedAccess,
+		}}
+	}))
+	reg1.RegisterAtomicCredential("redis", stubAtomicAuthenticator(func(context.Context, strategy.Target, strategy.Credential) registrybridge.Attempt {
+		credCalls.Add(1)
+		return registrybridge.Attempt{Result: result.Attempt{Success: true}}
+	}))
 
-	result := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       6379,
-		Service:    "redis",
-	}}, CredentialProbeOptions{
-		EnableUnauthorized: true,
-	})
-
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
-	}
-	got := result.Results[0]
-	if !got.Success {
-		t.Fatalf("expected unauthorized fallback success, got %+v", got)
-	}
-	if got.ProbeKind != ProbeKindUnauthorized {
-		t.Fatalf("expected unauthorized probe kind after credential setup failure, got %+v", got)
-	}
-	if got.FindingType != FindingTypeUnauthorizedAccess {
-		t.Fatalf("expected unauthorized finding type after credential setup failure, got %+v", got)
-	}
-}
-
-func TestRunWithRegistryPrefersUnauthorizedBeforeCredentialWhenBothSucceed(t *testing.T) {
-	registry := NewRegistry()
-
-	credential := &stubKindedProber{
-		name:    "redis-credential",
-		kind:    ProbeKindCredential,
-		service: "redis",
-		result: SecurityResult{
-			Service:     "redis",
-			ProbeKind:   ProbeKindCredential,
-			FindingType: FindingTypeCredentialValid,
-			Success:     true,
-			Username:    "default",
-			Password:    "default",
-		},
-	}
-	unauthorized := &stubKindedProber{
-		name:    "redis-unauth",
-		kind:    ProbeKindUnauthorized,
-		service: "redis",
-		result: SecurityResult{
-			Service:     "redis",
-			ProbeKind:   ProbeKindUnauthorized,
-			FindingType: FindingTypeUnauthorizedAccess,
-			Success:     true,
-			Evidence:    "INFO returned redis_version",
-		},
-	}
-	registry.Register(credential)
-	registry.Register(unauthorized)
-
-	result := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       6379,
-		Service:    "redis",
+	out1 := RunWithRegistry(context.Background(), reg1, []SecurityCandidate{{
+		Target: "demo", ResolvedIP: "127.0.0.1", Port: 6379, Service: "redis",
 	}}, CredentialProbeOptions{
 		EnableUnauthorized: true,
 		Credentials:        []Credential{{Username: "ignored", Password: "ignored"}},
 	})
+	if out1.Results[0].ProbeKind != ProbeKindUnauthorized || out1.Results[0].Status != StatusMatched || credCalls.Load() != 0 {
+		t.Fatalf("expected unauthorized hit without credential calls, got %+v credCalls=%d", out1.Results[0], credCalls.Load())
+	}
 
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
-	}
-	got := result.Results[0]
-	if got.ProbeKind != ProbeKindUnauthorized {
-		t.Fatalf("expected unauthorized result to win when both probes could succeed, got %+v", got)
-	}
-	if got.FindingType != FindingTypeUnauthorizedAccess {
-		t.Fatalf("expected unauthorized finding type, got %+v", got)
-	}
-	if credential.callCount != 0 {
-		t.Fatalf("expected credential prober to stay idle after unauthorized success, got %d calls", credential.callCount)
-	}
-	if unauthorized.callCount != 1 {
-		t.Fatalf("expected unauthorized prober to run first exactly once, got %d calls", unauthorized.callCount)
-	}
-}
-
-func TestRunWithRegistryFallsBackToCredentialAfterUnauthorizedFailure(t *testing.T) {
-	registry := NewRegistry()
-
-	unauthorized := &stubKindedProber{
-		name:    "redis-unauth",
-		kind:    ProbeKindUnauthorized,
-		service: "redis",
-		result: SecurityResult{
-			Service:     "redis",
-			ProbeKind:   ProbeKindUnauthorized,
-			FindingType: FindingTypeUnauthorizedAccess,
-			Error:       "authentication required",
-		},
-	}
-	credential := &stubKindedProber{
-		name:    "redis-credential",
-		kind:    ProbeKindCredential,
-		service: "redis",
-		result: SecurityResult{
-			Service:     "redis",
-			ProbeKind:   ProbeKindCredential,
-			FindingType: FindingTypeCredentialValid,
+	// 2. 未授权正常未命中时进入凭据认证
+	reg2 := NewRegistry()
+	reg2.RegisterAtomicUnauthorized("redis", stubAtomicUnauthorizedChecker(func(context.Context, strategy.Target) registrybridge.Attempt {
+		return registrybridge.Attempt{Result: result.Attempt{FindingType: result.FindingTypeUnauthorizedAccess}}
+	}))
+	reg2.RegisterAtomicCredential("redis", stubAtomicAuthenticator(func(_ context.Context, _ strategy.Target, cred strategy.Credential) registrybridge.Attempt {
+		return registrybridge.Attempt{Result: result.Attempt{
 			Success:     true,
-			Username:    "admin",
-			Password:    "admin",
-		},
-	}
-	registry.Register(credential)
-	registry.Register(unauthorized)
+			Username:    cred.Username,
+			Password:    cred.Password,
+			Evidence:    "atomic redis auth",
+			FindingType: result.FindingTypeCredentialValid,
+		}}
+	}))
 
-	result := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       6379,
-		Service:    "redis",
+	out2 := RunWithRegistry(context.Background(), reg2, []SecurityCandidate{{
+		Target: "demo", ResolvedIP: "127.0.0.1", Port: 6379, Service: "redis",
 	}}, CredentialProbeOptions{
 		EnableUnauthorized: true,
 		StopOnSuccess:      true,
 		Credentials:        []Credential{{Username: "admin", Password: "admin"}},
 	})
+	if !out2.Results[0].Success || out2.Results[0].ProbeKind != ProbeKindCredential || out2.Results[0].Status != StatusMatched {
+		t.Fatalf("expected credential match after clean unauth miss, got %+v", out2.Results[0])
+	}
 
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
-	}
-	got := result.Results[0]
-	if !got.Success {
-		t.Fatalf("expected credential fallback success after unauthorized failure, got %+v", got)
-	}
-	if got.ProbeKind != ProbeKindCredential {
-		t.Fatalf("expected credential result after unauthorized failure, got %+v", got)
-	}
-	if unauthorized.callCount != 1 || credential.callCount != 1 {
-		t.Fatalf("expected unauthorized then credential exactly once, got unauthorized=%d credential=%d", unauthorized.callCount, credential.callCount)
-	}
-}
-
-func TestRunWithRegistryFallsBackToAtomicCredentialAfterLegacyUnauthorizedFailure(t *testing.T) {
-	registry := NewRegistry()
-	var atomicCalls int32
-
-	registry.Register(&stubKindedProber{
-		name:    "redis-unauth",
-		kind:    ProbeKindUnauthorized,
-		service: "redis",
-		result: SecurityResult{
-			Service:     "redis",
-			ProbeKind:   ProbeKindUnauthorized,
-			FindingType: FindingTypeUnauthorizedAccess,
-			Error:       "authentication required",
-		},
-	})
-	registry.RegisterAtomicCredential("redis", stubAtomicAuthenticator(func(context.Context, strategy.Target, strategy.Credential) registrybridge.Attempt {
-		atomic.AddInt32(&atomicCalls, 1)
+	// 3. 未授权检查失败(connection)不得掩盖并直接中断，不进入凭据阶段
+	reg3 := NewRegistry()
+	var credCalls3 atomic.Int32
+	reg3.RegisterAtomicUnauthorized("redis", stubAtomicUnauthorizedChecker(func(context.Context, strategy.Target) registrybridge.Attempt {
 		return registrybridge.Attempt{Result: result.Attempt{
-			Success:     true,
-			Username:    "admin",
-			Password:    "admin",
-			FindingType: result.FindingTypeCredentialValid,
-			Evidence:    "atomic redis auth",
+			Error:     "dial refused",
+			ErrorCode: result.ErrorCodeConnection,
 		}}
 	}))
+	reg3.RegisterAtomicCredential("redis", stubAtomicAuthenticator(func(context.Context, strategy.Target, strategy.Credential) registrybridge.Attempt {
+		credCalls3.Add(1)
+		return registrybridge.Attempt{}
+	}))
 
-	result := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       6379,
-		Service:    "redis",
+	out3 := RunWithRegistry(context.Background(), reg3, []SecurityCandidate{{
+		Target: "demo", ResolvedIP: "127.0.0.1", Port: 6379, Service: "redis",
 	}}, CredentialProbeOptions{
 		EnableUnauthorized: true,
-		StopOnSuccess:      true,
 		Credentials:        []Credential{{Username: "admin", Password: "admin"}},
 	})
-
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
-	}
-	got := result.Results[0]
-	if !got.Success {
-		t.Fatalf("expected atomic credential fallback success after legacy unauthorized failure, got %+v", got)
-	}
-	if got.ProbeKind != ProbeKindCredential {
-		t.Fatalf("expected credential result after legacy unauthorized failure, got %+v", got)
-	}
-	if got.Evidence != "atomic redis auth" {
-		t.Fatalf("expected atomic credential evidence, got %+v", got)
-	}
-	if atomic.LoadInt32(&atomicCalls) != 1 {
-		t.Fatalf("expected exactly one atomic credential attempt, got %d", atomicCalls)
+	if out3.Results[0].Status != StatusInterrupted || out3.Results[0].ErrorCode != ErrorCodeConnection || credCalls3.Load() != 0 {
+		t.Fatalf("expected interrupted without credential calls, got %+v credCalls=%d", out3.Results[0], credCalls3.Load())
 	}
 }
 
-func TestRunWithRegistryKeepsExplicitCredentialsLiteralWithoutExpansion(t *testing.T) {
-	registry := NewRegistry()
-	var atomicCalls int32
+func TestRunWithRegistryEnforcesGlobalAndPerTargetConcurrencyAndOverride(t *testing.T) {
+	// mysql metadata lockout_risk=medium -> 默认目标额度 K=3
+	// ssh metadata lockout_risk=high -> 默认目标额度 K=1，显式 PerTargetConcurrency=3 可覆盖为 3
+	var (
+		mu             sync.Mutex
+		inFlightByKey  = map[string]int{}
+		maxByKey       = map[string]int{}
+		mysqlReached   atomic.Int32
+		sshOvReached   atomic.Int32
+	)
+	mysqlBarrier := make(chan struct{})
+	sshOvBarrier := make(chan struct{})
 
-	registry.RegisterAtomicCredential("redis", stubAtomicAuthenticator(func(context.Context, strategy.Target, strategy.Credential) registrybridge.Attempt {
-		atomic.AddInt32(&atomicCalls, 1)
-		return registrybridge.Attempt{Result: result.Attempt{
-			Success:     true,
-			Username:    "admin",
-			Password:    "admin",
-			FindingType: result.FindingTypeCredentialValid,
-			Evidence:    "atomic redis auth",
-		}}
-	}))
-
-	result := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       6379,
-		Service:    "redis",
-	}}, CredentialProbeOptions{
-		StopOnSuccess: true,
-		Credentials:   []Credential{{Username: "admin", Password: "admin"}},
-	})
-
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
-	}
-	if !result.Results[0].Success {
-		t.Fatalf("expected explicit credential success, got %+v", result.Results[0])
-	}
-	if atomic.LoadInt32(&atomicCalls) != 1 {
-		t.Fatalf("expected exactly one atomic credential attempt, got %d", atomicCalls)
-	}
-}
-
-func TestRunWithRegistryCountsMissingCredentialsAsFailed(t *testing.T) {
-	registry := NewRegistry()
-	registry.Register(&stubKindedProber{
-		name:    "customsvc-credential",
-		kind:    ProbeKindCredential,
-		service: "customsvc",
-	})
-
-	result := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       1234,
-		Service:    "customsvc",
-	}}, CredentialProbeOptions{})
-
-	if result.Meta.Failed != 1 {
-		t.Fatalf("expected missing credentials to count as failed, got %+v", result.Meta)
-	}
-	if result.Meta.Skipped != 0 {
-		t.Fatalf("expected missing credentials not to count as skipped, got %+v", result.Meta)
-	}
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
-	}
-	if result.Results[0].Error == "" {
-		t.Fatalf("expected missing credentials result to keep error detail, got %+v", result.Results[0])
-	}
-}
-
-func TestRunWithRegistryPreservesPublicProberCredentialBatchContract(t *testing.T) {
-	registry := NewRegistry()
-	prober := &observingPublicProber{
-		name:    "customsvc",
-		service: "customsvc",
-	}
-	registry.Register(prober)
-
-	opts := CredentialProbeOptions{
-		Timeout:            3 * time.Second,
-		StopOnSuccess:      false,
-		EnableUnauthorized: true,
-		Credentials: []Credential{
-			{Username: "a", Password: "1"},
-			{Username: "b", Password: "2"},
-		},
-	}
-
-	result := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       1234,
-		Service:    "customsvc",
-	}}, opts)
-
-	if len(result.Results) != 1 || !result.Results[0].Success {
-		t.Fatalf("expected public prober success, got %+v", result)
-	}
-	if prober.calls != 1 {
-		t.Fatalf("expected public prober to be called once, got %d", prober.calls)
-	}
-	if prober.lastCredCount != 2 {
-		t.Fatalf("expected public prober to receive full credential batch, got %d", prober.lastCredCount)
-	}
-	wantOpts := opts
-	wantOpts.Concurrency = 10
-	if !reflect.DeepEqual(prober.lastOpts, wantOpts) {
-		t.Fatalf("expected public prober to receive defaulted opts, got %+v want %+v", prober.lastOpts, wantOpts)
-	}
-}
-
-func TestRunWithRegistryCoreProberContinuesWhenStopOnSuccessDisabled(t *testing.T) {
-	registry := NewRegistry()
-	prober := &observingCoreProber{name: "coresvc", service: "coresvc"}
-	registry.registerCoreProber(prober)
-
-	result := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       1234,
-		Service:    "coresvc",
-	}}, CredentialProbeOptions{
-		StopOnSuccess: false,
-		Credentials: []Credential{
-			{Username: "a", Password: "1"},
-			{Username: "b", Password: "2"},
-		},
-	})
-
-	if len(result.Results) != 1 || !result.Results[0].Success {
-		t.Fatalf("expected core-backed success, got %+v", result)
-	}
-	if prober.calls != 2 {
-		t.Fatalf("expected core-backed loop to continue after success, got %d calls", prober.calls)
-	}
-	if result.Results[0].Username != "b" || result.Results[0].Password != "2" {
-		t.Fatalf("expected last success to surface when stop is disabled, got %+v", result.Results[0])
-	}
-}
-
-func TestRunWithRegistryPrefersAtomicCredentialPluginOverLegacyCoreProber(t *testing.T) {
-	registry := NewRegistry()
-	registry.RegisterAtomicCredential("ssh", stubAtomicAuthenticator(func(context.Context, strategy.Target, strategy.Credential) registrybridge.Attempt {
-		return registrybridge.Attempt{Result: result.Attempt{
-			Success:     true,
-			Username:    "root",
-			Password:    "password",
-			FindingType: result.FindingTypeCredentialValid,
-			Evidence:    "atomic ssh auth",
-		}}
-	}))
-	coreProber := &observingCoreProber{name: "ssh", service: "ssh"}
-	registry.registerCoreProber(coreProber)
-
-	out := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       22,
-		Service:    "ssh",
-	}}, CredentialProbeOptions{
-		StopOnSuccess: true,
-		Credentials:   []Credential{{Username: "root", Password: "password"}},
-	})
-
-	if len(out.Results) != 1 || !out.Results[0].Success {
-		t.Fatalf("expected atomic credential success, got %+v", out)
-	}
-	if out.Results[0].Evidence != "atomic ssh auth" {
-		t.Fatalf("expected atomic evidence, got %+v", out.Results[0])
-	}
-	if coreProber.calls != 0 {
-		t.Fatalf("expected legacy core prober to stay idle, got %d calls", coreProber.calls)
-	}
-}
-
-func TestRunWithRegistryUsesAtomicCredentialPathForBuiltinFTP(t *testing.T) {
-	registry := NewRegistry()
-
-	var calls int32
-	registry.RegisterAtomicCredential("ftp", stubAtomicAuthenticator(func(context.Context, strategy.Target, strategy.Credential) registrybridge.Attempt {
-		atomic.AddInt32(&calls, 1)
-		return registrybridge.Attempt{Result: result.Attempt{
-			Success:     true,
-			Username:    "admin",
-			Password:    "admin",
-			FindingType: result.FindingTypeCredentialValid,
-			Evidence:    "FTP authentication succeeded",
-		}}
-	}))
-	coreProber := &observingCoreProber{name: "ftp", service: "ftp"}
-	registry.registerCoreProber(coreProber)
-
-	out := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target: "demo", ResolvedIP: "127.0.0.1", Port: 21, Service: "ftp",
-	}}, CredentialProbeOptions{
-		Credentials:   []Credential{{Username: "admin", Password: "admin"}},
-		StopOnSuccess: true,
-	})
-
-	if len(out.Results) != 1 || !out.Results[0].Success {
-		t.Fatalf("expected atomic success, got %+v", out)
-	}
-	if atomic.LoadInt32(&calls) != 1 {
-		t.Fatalf("expected exactly one atomic attempt, got %d", calls)
-	}
-	if coreProber.calls != 0 {
-		t.Fatalf("expected legacy core prober to stay idle, got %d calls", coreProber.calls)
-	}
-}
-
-func TestRunWithRegistryPrefersAtomicUnauthorizedPluginOverLegacyCoreProber(t *testing.T) {
-	registry := NewRegistry()
-	registry.RegisterAtomicUnauthorized("redis", stubAtomicUnauthorizedChecker(func(context.Context, strategy.Target) registrybridge.Attempt {
-		return registrybridge.Attempt{Result: result.Attempt{
-			Success:     true,
-			FindingType: result.FindingTypeUnauthorizedAccess,
-			Evidence:    "atomic redis unauth",
-		}}
-	}))
-	coreProber := &observingCoreUnauthorizedProber{name: "redis-unauthorized", service: "redis"}
-	registry.registerCoreProber(coreProber)
-
-	out := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       6379,
-		Service:    "redis",
-	}}, CredentialProbeOptions{
-		EnableUnauthorized: true,
-	})
-
-	if len(out.Results) != 1 || !out.Results[0].Success {
-		t.Fatalf("expected atomic unauthorized success, got %+v", out)
-	}
-	if out.Results[0].Evidence != "atomic redis unauth" {
-		t.Fatalf("expected atomic evidence, got %+v", out.Results[0])
-	}
-	if coreProber.calls != 0 {
-		t.Fatalf("expected legacy unauthorized core prober to stay idle, got %d calls", coreProber.calls)
-	}
-}
-
-func TestRunWithRegistrySupportsAtomicOnlyCredentialPlugin(t *testing.T) {
-	registry := NewRegistry()
-	registry.RegisterAtomicCredential("atomicsvc", stubAtomicAuthenticator(func(context.Context, strategy.Target, strategy.Credential) registrybridge.Attempt {
-		return registrybridge.Attempt{Result: result.Attempt{
-			Success:     true,
-			Username:    "root",
-			Password:    "password",
-			FindingType: result.FindingTypeCredentialValid,
-			Evidence:    "atomic only auth",
-		}}
-	}))
-
-	out := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       1234,
-		Service:    "atomicsvc",
-	}}, CredentialProbeOptions{
-		StopOnSuccess: true,
-		Credentials:   []Credential{{Username: "root", Password: "password"}},
-	})
-
-	if len(out.Results) != 1 || !out.Results[0].Success {
-		t.Fatalf("expected atomic-only success, got %+v", out)
-	}
-	if out.Results[0].Evidence != "atomic only auth" {
-		t.Fatalf("expected atomic-only evidence, got %+v", out.Results[0])
-	}
-}
-
-func TestRunWithRegistryPassesTimeoutToAtomicCredentialPlugin(t *testing.T) {
-	registry := NewRegistry()
-	registry.RegisterAtomicCredential("atomicsvc", stubAtomicAuthenticator(func(ctx context.Context, _ strategy.Target, _ strategy.Credential) registrybridge.Attempt {
-		if _, ok := ctx.Deadline(); !ok {
-			t.Fatal("expected atomic credential plugin to receive deadline")
+	reg := NewRegistry()
+	reg.RegisterAtomicCredential("mysql", stubAtomicAuthenticator(func(ctx context.Context, target strategy.Target, _ strategy.Credential) registrybridge.Attempt {
+		mu.Lock()
+		inFlightByKey[target.IP]++
+		if inFlightByKey[target.IP] > maxByKey[target.IP] {
+			maxByKey[target.IP] = inFlightByKey[target.IP]
 		}
-		return registrybridge.Attempt{Result: result.Attempt{
-			Success:     true,
-			FindingType: result.FindingTypeCredentialValid,
-			Evidence:    "deadline observed",
-		}}
+		mu.Unlock()
+
+		if mysqlReached.Add(1) == 3 {
+			close(mysqlBarrier)
+		}
+		select {
+		case <-mysqlBarrier:
+		case <-ctx.Done():
+		}
+
+		mu.Lock()
+		inFlightByKey[target.IP]--
+		mu.Unlock()
+		return registrybridge.Attempt{Result: result.Attempt{Error: "bad", ErrorCode: result.ErrorCodeAuthentication}}
+	}))
+	reg.RegisterAtomicCredential("ssh", stubAtomicAuthenticator(func(ctx context.Context, target strategy.Target, _ strategy.Credential) registrybridge.Attempt {
+		mu.Lock()
+		inFlightByKey[target.IP]++
+		if inFlightByKey[target.IP] > maxByKey[target.IP] {
+			maxByKey[target.IP] = inFlightByKey[target.IP]
+		}
+		mu.Unlock()
+
+		if target.IP == "10.0.0.3" {
+			if sshOvReached.Add(1) == 3 {
+				close(sshOvBarrier)
+			}
+			select {
+			case <-sshOvBarrier:
+			case <-ctx.Done():
+			}
+		} else {
+			time.Sleep(30 * time.Millisecond)
+		}
+
+		mu.Lock()
+		inFlightByKey[target.IP]--
+		mu.Unlock()
+		return registrybridge.Attempt{Result: result.Attempt{Error: "bad", ErrorCode: result.ErrorCodeAuthentication}}
+	}))
+
+	creds := []Credential{
+		{Username: "u", Password: "1"},
+		{Username: "u", Password: "2"},
+		{Username: "u", Password: "3"},
+		{Username: "u", Password: "4"},
+		{Username: "u", Password: "5"},
+		{Username: "u", Password: "6"},
+	}
+
+	// 1. MySQL (medium) 默认 K=3，SSH (high) 默认 K=1
+	out := RunWithRegistry(context.Background(), reg, []SecurityCandidate{
+		{Target: "db", ResolvedIP: "10.0.0.1", Port: 3306, Service: "mysql"},
+		{Target: "box", ResolvedIP: "10.0.0.2", Port: 22, Service: "ssh"},
+	}, CredentialProbeOptions{
+		Concurrency: 6,
+		Timeout:     time.Second,
+		Credentials: creds,
+	})
+	if out.Meta.Attempted != 2 || out.Results[0].Status != StatusCompleted || out.Results[1].Status != StatusCompleted {
+		t.Fatalf("unexpected run result: %+v", out)
+	}
+	if maxByKey["10.0.0.1"] != 3 {
+		t.Fatalf("expected MySQL(medium) default per-target concurrency 3, got %d", maxByKey["10.0.0.1"])
+	}
+	if maxByKey["10.0.0.2"] != 1 {
+		t.Fatalf("expected SSH(high) default per-target concurrency 1, got %d", maxByKey["10.0.0.2"])
+	}
+
+	// 2. 显式 PerTargetConcurrency=3 覆盖 SSH 默认 K=1
+	outOverride := RunWithRegistry(context.Background(), reg, []SecurityCandidate{{
+		Target: "box2", ResolvedIP: "10.0.0.3", Port: 22, Service: "ssh",
+	}}, CredentialProbeOptions{
+		Concurrency:          5,
+		PerTargetConcurrency: 3,
+		Timeout:              time.Second,
+		Credentials:          creds,
+	})
+	if outOverride.Results[0].Status != StatusCompleted || maxByKey["10.0.0.3"] != 3 {
+		t.Fatalf("expected explicit PerTargetConcurrency=3 override on SSH, got %+v max=%d", outOverride.Results[0], maxByKey["10.0.0.3"])
+	}
+}
+
+func TestRunWithRegistryUsesBuiltinCredentialsWhenOverridesMissing(t *testing.T) {
+	registry := NewRegistry()
+	var seenCreds atomic.Int32
+	registry.RegisterAtomicCredential("ssh", stubAtomicAuthenticator(func(_ context.Context, _ strategy.Target, cred strategy.Credential) registrybridge.Attempt {
+		n := seenCreds.Add(1)
+		if n == 1 {
+			return registrybridge.Attempt{Result: result.Attempt{
+				Success:     true,
+				Username:    cred.Username,
+				Password:    cred.Password,
+				Evidence:    "matched",
+				FindingType: result.FindingTypeCredentialValid,
+			}}
+		}
+		return registrybridge.Attempt{Result: result.Attempt{Error: "bad", ErrorCode: result.ErrorCodeAuthentication}}
 	}))
 
 	out := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       1234,
-		Service:    "atomicsvc",
+		Target: "demo", ResolvedIP: "127.0.0.1", Port: 22, Service: "ssh",
 	}}, CredentialProbeOptions{
-		Timeout:       time.Second,
-		StopOnSuccess: true,
-		Credentials:   []Credential{{Username: "root", Password: "password"}},
+		Timeout:              time.Second,
+		PerTargetConcurrency: 1,
+		StopOnSuccess:        true,
 	})
 
-	if len(out.Results) != 1 || !out.Results[0].Success {
-		t.Fatalf("expected atomic timeout-aware success, got %+v", out)
+	if out.Meta.Attempted != 1 || out.Meta.Succeeded != 1 || seenCreds.Load() == 0 {
+		t.Fatalf("expected builtin credentials loaded and attempted, got %+v seen=%d", out, seenCreds.Load())
 	}
-}
-
-func TestRunWithRegistryBuiltinAtomicProtocolSkipsLegacyCompatibilityBranch(t *testing.T) {
-	registry := NewRegistry()
-	registry.RegisterAtomicCredential("ftp", stubAtomicAuthenticator(func(context.Context, strategy.Target, strategy.Credential) registrybridge.Attempt {
-		return registrybridge.Attempt{Result: result.Attempt{
-			Success:     true,
-			Username:    "admin",
-			Password:    "admin",
-			FindingType: result.FindingTypeCredentialValid,
-		}}
-	}))
-
-	out := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target: "demo", ResolvedIP: "127.0.0.1", Port: 21, Service: "ftp",
-	}}, CredentialProbeOptions{
-		Credentials: []Credential{{Username: "admin", Password: "admin"}},
-	})
-
-	if len(out.Results) != 1 || !out.Results[0].Success {
-		t.Fatalf("expected builtin atomic success, got %+v", out)
-	}
-}
-
-func TestRunUsesDefaultRegistryForRedisUnauthorized(t *testing.T) {
-	container := testutil.StartRedisNoAuth(t)
-
-	result := Run(context.Background(), []SecurityCandidate{{
-		Target:     container.Host,
-		ResolvedIP: container.Host,
-		Port:       container.Port,
-		Service:    "redis",
-	}}, CredentialProbeOptions{
-		Timeout:            5 * time.Second,
-		EnableUnauthorized: true,
-	})
-
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
-	}
-	got := result.Results[0]
-	if !got.Success {
-		t.Fatalf("expected redis unauthorized success via default registry, got %+v", got)
-	}
-	if got.ProbeKind != ProbeKindUnauthorized {
-		t.Fatalf("expected redis unauthorized probe kind via default registry, got %+v", got)
-	}
-	if got.FindingType != FindingTypeUnauthorizedAccess {
-		t.Fatalf("expected redis unauthorized finding type via default registry, got %+v", got)
-	}
-}
-
-func TestRunUsesDefaultRegistryForMongoDBUnauthorized(t *testing.T) {
-	container := testutil.StartMongoDBNoAuth(t)
-
-	result := Run(context.Background(), []SecurityCandidate{{
-		Target:     container.Host,
-		ResolvedIP: container.Host,
-		Port:       container.Port,
-		Service:    "mongodb",
-	}}, CredentialProbeOptions{
-		Timeout:            5 * time.Second,
-		EnableUnauthorized: true,
-	})
-
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
-	}
-	got := result.Results[0]
-	if !got.Success {
-		t.Fatalf("expected mongodb unauthorized success via default registry, got %+v", got)
-	}
-	if got.ProbeKind != ProbeKindUnauthorized {
-		t.Fatalf("expected mongodb unauthorized probe kind via default registry, got %+v", got)
-	}
-	if got.FindingType != FindingTypeUnauthorizedAccess {
-		t.Fatalf("expected mongodb unauthorized finding type via default registry, got %+v", got)
-	}
-}
-
-func TestRunUsesDefaultRegistryForMongoDBCredentialAfterUnauthorizedFailure(t *testing.T) {
-	container := testutil.StartMongoDBWithAuth(t, testutil.MongoDBConfig{
-		Username: "admin",
-		Password: "admin",
-	})
-
-	result := Run(context.Background(), []SecurityCandidate{{
-		Target:     container.Host,
-		ResolvedIP: container.Host,
-		Port:       container.Port,
-		Service:    "mongodb",
-	}}, CredentialProbeOptions{
-		Timeout:            5 * time.Second,
-		EnableUnauthorized: true,
-	})
-
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
-	}
-	got := result.Results[0]
-	if !got.Success {
-		t.Fatalf("expected mongodb credential success via default registry fallback, got %+v", got)
-	}
-	if got.ProbeKind != ProbeKindCredential {
-		t.Fatalf("expected mongodb credential probe kind via default registry fallback, got %+v", got)
-	}
-	if got.FindingType != FindingTypeCredentialValid {
-		t.Fatalf("expected mongodb credential finding type via default registry fallback, got %+v", got)
-	}
-	if got.Username == "" || got.Password == "" {
-		t.Fatalf("expected mongodb credential result to include username/password, got %+v", got)
-	}
-}
-
-func TestRunUsesDefaultRegistryForMemcachedUnauthorized(t *testing.T) {
-	container := testutil.StartMemcachedNoAuth(t)
-
-	result := Run(context.Background(), []SecurityCandidate{{
-		Target:     container.Host,
-		ResolvedIP: container.Host,
-		Port:       container.Port,
-		Service:    "memcached",
-	}}, CredentialProbeOptions{
-		Timeout:            5 * time.Second,
-		EnableUnauthorized: true,
-	})
-
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
-	}
-	got := result.Results[0]
-	if !got.Success {
-		t.Fatalf("expected memcached unauthorized success via default registry, got %+v", got)
-	}
-	if got.ProbeKind != ProbeKindUnauthorized {
-		t.Fatalf("expected memcached unauthorized probe kind via default registry, got %+v", got)
-	}
-	if got.FindingType != FindingTypeUnauthorizedAccess {
-		t.Fatalf("expected memcached unauthorized finding type via default registry, got %+v", got)
-	}
-}
-
-func TestRunUsesDefaultRegistryForZookeeperUnauthorized(t *testing.T) {
-	container := testutil.StartZookeeperNoAuth(t)
-
-	result := Run(context.Background(), []SecurityCandidate{{
-		Target:     container.Host,
-		ResolvedIP: container.Host,
-		Port:       container.Port,
-		Service:    "zookeeper",
-	}}, CredentialProbeOptions{
-		Timeout:            5 * time.Second,
-		EnableUnauthorized: true,
-	})
-
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
-	}
-	got := result.Results[0]
-	if !got.Success {
-		t.Fatalf("expected zookeeper unauthorized success via default registry, got %+v", got)
-	}
-	if got.ProbeKind != ProbeKindUnauthorized {
-		t.Fatalf("expected zookeeper unauthorized probe kind via default registry, got %+v", got)
-	}
-	if got.FindingType != FindingTypeUnauthorizedAccess {
-		t.Fatalf("expected zookeeper unauthorized finding type via default registry, got %+v", got)
-	}
-}
-
-func TestRunSkipsUnsupportedCandidates(t *testing.T) {
-	r := NewRegistry()
-	result := RunWithRegistry(context.Background(), r, []SecurityCandidate{{Service: "http", Port: 80}}, CredentialProbeOptions{})
-	if result.Meta.Candidates != 1 {
-		t.Fatalf("expected one candidate, got %+v", result.Meta)
-	}
-	if result.Meta.Skipped != 1 {
-		t.Fatalf("expected one skipped candidate, got %+v", result.Meta)
-	}
-}
-
-func TestRunUsesBuiltinCredentialsWhenOverridesMissing(t *testing.T) {
-	registry := NewRegistry()
-	prober := &stubSuccessProber{name: "ssh"}
-	registry.Register(prober)
-
-	result := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       22,
-		Service:    "ssh",
-	}}, CredentialProbeOptions{Timeout: time.Second})
-
-	if result.Meta.Attempted != 1 {
-		t.Fatalf("expected attempted candidate, got %+v", result.Meta)
-	}
-	if prober.credCount == 0 {
-		t.Fatal("expected builtin credentials to be loaded")
-	}
-	if result.Results[0].Username == "" || result.Results[0].Password == "" {
-		t.Fatalf("expected result to include credential evidence, got %+v", result.Results[0])
-	}
-}
-
-func TestRunWithRegistryInternalKeepsCoreOnlyStateAfterEnrichment(t *testing.T) {
-	registry := NewRegistry()
-	registry.registerCoreProber(coreStateProber{
-		name:    "ssh-core",
-		service: "ssh",
-		result: core.SecurityResult{
-			Service:       "ssh",
-			ProbeKind:     ProbeKindCredential,
-			FindingType:   FindingTypeCredentialValid,
-			Success:       true,
-			Stage:         core.StageConfirmed,
-			FailureReason: core.FailureReasonAuthentication,
-			Capabilities:  []core.Capability{core.CapabilityReadable},
-			Risk:          core.RiskHigh,
-		},
-	})
-
-	restore := stubCoreEnrichmentRunner(func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-		result.Stage = core.StageEnriched
-		result.Enrichment = map[string]any{"source": "stub"}
-		return result
-	})
-	defer restore()
-
-	result := runWithRegistryInternal(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       22,
-		Service:    "ssh",
-	}}, CredentialProbeOptions{
-		EnableEnrichment: true,
-		Credentials:      []Credential{{Username: "root", Password: "root"}},
-	})
-
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 internal result, got %d", len(result.Results))
-	}
-	got := result.Results[0]
-	if got.Stage != core.StageEnriched {
-		t.Fatalf("expected stage to survive enrichment, got %+v", got)
-	}
-	if got.FailureReason != core.FailureReasonAuthentication {
-		t.Fatalf("expected failure reason to be preserved, got %+v", got)
-	}
-	if !reflect.DeepEqual(got.Capabilities, []core.Capability{core.CapabilityReadable}) {
-		t.Fatalf("expected capabilities to be preserved, got %+v", got)
-	}
-	if got.Risk != core.RiskHigh {
-		t.Fatalf("expected risk to be preserved, got %+v", got)
+	if out.Results[0].Username == "" {
+		t.Fatalf("expected matched credential username, got %+v", out.Results[0])
 	}
 }
 
 func TestRunWithRegistryZeroCandidatesKeepsNilResults(t *testing.T) {
-	result := RunWithRegistry(context.Background(), NewRegistry(), nil, CredentialProbeOptions{})
-	if result.Results != nil {
-		t.Fatalf("expected nil results for zero candidates, got %#v", result.Results)
+	out := RunWithRegistry(context.Background(), NewRegistry(), nil, CredentialProbeOptions{})
+	if out.Results != nil {
+		t.Fatalf("expected nil results for zero candidates, got %#v", out.Results)
 	}
-
-	data, err := result.ToJSON(false)
+	data, err := out.ToJSON(false)
 	if err != nil {
 		t.Fatalf("marshal zero-candidate result: %v", err)
 	}
-
 	var decoded struct {
 		Results []SecurityResult `json:"Results"`
 	}
@@ -921,7 +319,6 @@ func TestRunWithRegistryZeroCandidatesKeepsNilResults(t *testing.T) {
 func TestApplyDefaultsFillsCredentialProbeOptions(t *testing.T) {
 	opts := CredentialProbeOptions{}
 	applyDefaults(&opts)
-
 	if opts.Concurrency != 10 {
 		t.Fatalf("expected default concurrency 10, got %d", opts.Concurrency)
 	}
@@ -938,223 +335,72 @@ func TestRunAccountsCanceledCandidates(t *testing.T) {
 		{Target: "a", ResolvedIP: "127.0.0.1", Port: 22, Service: "ssh"},
 		{Target: "b", ResolvedIP: "127.0.0.1", Port: 23, Service: "telnet"},
 	}
-	result := RunWithRegistry(ctx, NewRegistry(), candidates, CredentialProbeOptions{})
+	out := RunWithRegistry(ctx, NewRegistry(), candidates, CredentialProbeOptions{})
 
-	if result.Meta.Candidates != len(candidates) {
-		t.Fatalf("expected %d candidates, got %+v", len(candidates), result.Meta)
+	if out.Meta.Candidates != 2 || out.Meta.Failed != 2 || out.Meta.Attempted != 0 || len(out.Results) != 2 {
+		t.Fatalf("unexpected canceled run result: %+v", out)
 	}
-	if len(result.Results) != len(candidates) {
-		t.Fatalf("expected %d results, got %d", len(candidates), len(result.Results))
-	}
-	if result.Meta.Failed != len(candidates) {
-		t.Fatalf("expected %d failed canceled candidates, got %+v", len(candidates), result.Meta)
-	}
-	for i, item := range result.Results {
-		if item.Target != candidates[i].Target || item.Error == "" {
-			t.Fatalf("expected canceled result for candidate %d, got %+v", i, item)
+	for i, item := range out.Results {
+		if item.Target != candidates[i].Target || item.Status != StatusCanceled || item.ErrorCode != ErrorCodeCanceled {
+			t.Fatalf("expected canceled result for %d, got %+v", i, item)
 		}
 	}
 }
 
-func TestRunRespectsWorkerPoolConcurrency(t *testing.T) {
-	registry := NewRegistry()
-	prober := &stubCountingProber{name: "ssh", pause: 40 * time.Millisecond}
-	registry.Register(prober)
-
-	candidates := make([]SecurityCandidate, 0, 8)
-	for i := 0; i < 8; i++ {
-		candidates = append(candidates, SecurityCandidate{
-			Target:     "demo",
-			ResolvedIP: "127.0.0.1",
-			Port:       22,
-			Service:    "ssh",
-		})
-	}
-
-	result := RunWithRegistry(context.Background(), registry, candidates, CredentialProbeOptions{
-		Concurrency: 2,
-		Timeout:     time.Second,
-		Credentials: []Credential{{Username: "admin", Password: "admin"}},
-	})
-
-	if result.Meta.Attempted != len(candidates) {
-		t.Fatalf("expected %d attempts, got %+v", len(candidates), result.Meta)
-	}
-	if got := atomic.LoadInt32(&prober.maxActive); got > 2 {
-		t.Fatalf("expected at most 2 concurrent probes, got %d", got)
-	}
-	if got := atomic.LoadInt32(&prober.maxActive); got < 2 {
-		t.Fatalf("expected worker pool to use more than one worker, got %d", got)
+func TestRunSkipsUnsupportedCandidates(t *testing.T) {
+	out := RunWithRegistry(context.Background(), NewRegistry(), []SecurityCandidate{{Service: "http", Port: 80}}, CredentialProbeOptions{})
+	if out.Meta.Candidates != 1 || out.Meta.Skipped != 1 || out.Results[0].Status != StatusSkipped {
+		t.Fatalf("expected 1 skipped candidate, got %+v", out)
 	}
 }
 
-func TestDefaultRegistryRegistersAtomicCredentialCapabilities(t *testing.T) {
-	r := DefaultRegistry()
-	for _, candidate := range []SecurityCandidate{
-		{Service: "ssh", Port: 22},
-		{Service: "ftp", Port: 21},
-		{Service: "mysql", Port: 3306},
-		{Service: "postgresql", Port: 5432},
-		{Service: "redis", Port: 6379},
-		{Service: "telnet", Port: 23},
-	} {
-		if !r.hasCapability(candidate, ProbeKindCredential) {
-			t.Fatalf("expected credential capability for service %q", candidate.Service)
-		}
-		if _, ok := r.lookupAtomicCredential(candidate); !ok {
-			t.Fatalf("expected atomic credential plugin for service %q", candidate.Service)
-		}
-		if _, ok := r.Lookup(candidate, ProbeKindCredential); ok {
-			t.Fatalf("expected credential lookup miss for service %q", candidate.Service)
-		}
+func TestRunUsesDefaultRegistryForRedisUnauthorizedIntegration(t *testing.T) {
+	container := testutil.StartRedisNoAuth(t)
+	out := Run(context.Background(), []SecurityCandidate{{
+		Target: container.Host, ResolvedIP: container.Host, Port: container.Port, Service: "redis",
+	}}, CredentialProbeOptions{Timeout: 5 * time.Second, EnableUnauthorized: true})
+	if len(out.Results) != 1 || !out.Results[0].Success || out.Results[0].ProbeKind != ProbeKindUnauthorized {
+		t.Fatalf("unexpected redis unauthorized integration result: %+v", out)
 	}
 }
 
-type stubKindedProber struct {
-	name      string
-	kind      ProbeKind
-	service   string
-	result    SecurityResult
-	callCount int
-}
-
-func (s *stubKindedProber) Name() string { return s.name }
-
-func (s *stubKindedProber) Kind() ProbeKind { return s.kind }
-
-func (s *stubKindedProber) Match(candidate SecurityCandidate) bool {
-	return candidate.Service == s.service
-}
-
-func (s *stubKindedProber) Probe(context.Context, SecurityCandidate, CredentialProbeOptions, []Credential) SecurityResult {
-	s.callCount++
-	return s.result
-}
-
-type stubSuccessProber struct {
-	name      string
-	credCount int
-}
-
-func (s *stubSuccessProber) Name() string { return s.name }
-
-func (s *stubSuccessProber) Kind() ProbeKind { return ProbeKindCredential }
-
-func (s *stubSuccessProber) Match(candidate SecurityCandidate) bool {
-	return candidate.Service == s.name
-}
-
-func (s *stubSuccessProber) Probe(_ context.Context, candidate SecurityCandidate, _ CredentialProbeOptions, creds []Credential) SecurityResult {
-	s.credCount = len(creds)
-	result := SecurityResult{
-		Target:      candidate.Target,
-		ResolvedIP:  candidate.ResolvedIP,
-		Port:        candidate.Port,
-		Service:     candidate.Service,
-		FindingType: FindingTypeCredentialValid,
-		Success:     len(creds) > 0,
+func TestRunUsesDefaultRegistryForMongoDBUnauthorizedIntegration(t *testing.T) {
+	container := testutil.StartMongoDBNoAuth(t)
+	out := Run(context.Background(), []SecurityCandidate{{
+		Target: container.Host, ResolvedIP: container.Host, Port: container.Port, Service: "mongodb",
+	}}, CredentialProbeOptions{Timeout: 5 * time.Second, EnableUnauthorized: true})
+	if len(out.Results) != 1 || !out.Results[0].Success || out.Results[0].ProbeKind != ProbeKindUnauthorized {
+		t.Fatalf("unexpected mongodb unauthorized integration result: %+v", out)
 	}
-	if len(creds) > 0 {
-		result.Username = creds[0].Username
-		result.Password = creds[0].Password
+}
+
+func TestRunUsesDefaultRegistryForMongoDBCredentialAfterUnauthorizedMissIntegration(t *testing.T) {
+	container := testutil.StartMongoDBWithAuth(t, testutil.MongoDBConfig{Username: "admin", Password: "admin"})
+	out := Run(context.Background(), []SecurityCandidate{{
+		Target: container.Host, ResolvedIP: container.Host, Port: container.Port, Service: "mongodb",
+	}}, CredentialProbeOptions{Timeout: 5 * time.Second, EnableUnauthorized: true})
+	if len(out.Results) != 1 || !out.Results[0].Success || out.Results[0].ProbeKind != ProbeKindCredential {
+		t.Fatalf("unexpected mongodb fallback integration result: %+v", out)
 	}
-	return result
 }
 
-type observingPublicProber struct {
-	name          string
-	service       string
-	calls         int
-	lastCredCount int
-	lastOpts      CredentialProbeOptions
-}
-
-func (p *observingPublicProber) Name() string { return p.name }
-
-func (p *observingPublicProber) Kind() ProbeKind { return ProbeKindCredential }
-
-func (p *observingPublicProber) Match(candidate SecurityCandidate) bool {
-	return candidate.Service == p.service
-}
-
-func (p *observingPublicProber) Probe(_ context.Context, candidate SecurityCandidate, opts CredentialProbeOptions, creds []Credential) SecurityResult {
-	p.calls++
-	p.lastCredCount = len(creds)
-	p.lastOpts = opts
-
-	result := SecurityResult{
-		Target:      candidate.Target,
-		ResolvedIP:  candidate.ResolvedIP,
-		Port:        candidate.Port,
-		Service:     candidate.Service,
-		ProbeKind:   ProbeKindCredential,
-		FindingType: FindingTypeCredentialValid,
-		Success:     len(creds) > 0,
+func TestRunUsesDefaultRegistryForMemcachedUnauthorizedIntegration(t *testing.T) {
+	container := testutil.StartMemcachedNoAuth(t)
+	out := Run(context.Background(), []SecurityCandidate{{
+		Target: container.Host, ResolvedIP: container.Host, Port: container.Port, Service: "memcached",
+	}}, CredentialProbeOptions{Timeout: 5 * time.Second, EnableUnauthorized: true})
+	if len(out.Results) != 1 || !out.Results[0].Success || out.Results[0].ProbeKind != ProbeKindUnauthorized {
+		t.Fatalf("unexpected memcached unauthorized integration result: %+v", out)
 	}
-	if len(creds) > 0 {
-		result.Username = creds[0].Username
-		result.Password = creds[0].Password
-	}
-	return result
 }
 
-type observingCoreProber struct {
-	name    string
-	service string
-	calls   int
-}
-
-func (p *observingCoreProber) Name() string { return p.name }
-
-func (p *observingCoreProber) Kind() core.ProbeKind { return core.ProbeKindCredential }
-
-func (p *observingCoreProber) Match(candidate core.SecurityCandidate) bool {
-	return candidate.Service == p.service
-}
-
-func (p *observingCoreProber) Probe(_ context.Context, candidate core.SecurityCandidate, _ core.CredentialProbeOptions, creds []core.Credential) core.SecurityResult {
-	p.calls++
-	result := core.SecurityResult{
-		Target:      candidate.Target,
-		ResolvedIP:  candidate.ResolvedIP,
-		Port:        candidate.Port,
-		Service:     candidate.Service,
-		ProbeKind:   core.ProbeKindCredential,
-		FindingType: core.FindingTypeCredentialValid,
-		Success:     len(creds) > 0,
-	}
-	if len(creds) > 0 {
-		result.Username = creds[0].Username
-		result.Password = creds[0].Password
-	}
-	return result
-}
-
-type observingCoreUnauthorizedProber struct {
-	name    string
-	service string
-	calls   int
-}
-
-func (p *observingCoreUnauthorizedProber) Name() string { return p.name }
-
-func (p *observingCoreUnauthorizedProber) Kind() core.ProbeKind { return core.ProbeKindUnauthorized }
-
-func (p *observingCoreUnauthorizedProber) Match(candidate core.SecurityCandidate) bool {
-	return candidate.Service == p.service
-}
-
-func (p *observingCoreUnauthorizedProber) Probe(_ context.Context, candidate core.SecurityCandidate, _ core.CredentialProbeOptions, _ []core.Credential) core.SecurityResult {
-	p.calls++
-	return core.SecurityResult{
-		Target:      candidate.Target,
-		ResolvedIP:  candidate.ResolvedIP,
-		Port:        candidate.Port,
-		Service:     candidate.Service,
-		ProbeKind:   core.ProbeKindUnauthorized,
-		FindingType: core.FindingTypeUnauthorizedAccess,
-		Success:     true,
-		Evidence:    "legacy redis unauth",
+func TestRunUsesDefaultRegistryForZookeeperUnauthorizedIntegration(t *testing.T) {
+	container := testutil.StartZookeeperNoAuth(t)
+	out := Run(context.Background(), []SecurityCandidate{{
+		Target: container.Host, ResolvedIP: container.Host, Port: container.Port, Service: "zookeeper",
+	}}, CredentialProbeOptions{Timeout: 5 * time.Second, EnableUnauthorized: true})
+	if len(out.Results) != 1 || !out.Results[0].Success || out.Results[0].ProbeKind != ProbeKindUnauthorized {
+		t.Fatalf("unexpected zookeeper unauthorized integration result: %+v", out)
 	}
 }
 
@@ -1168,72 +414,4 @@ type stubAtomicUnauthorizedChecker func(context.Context, strategy.Target) regist
 
 func (f stubAtomicUnauthorizedChecker) CheckUnauthorizedOnce(ctx context.Context, target strategy.Target) registrybridge.Attempt {
 	return f(ctx, target)
-}
-
-type stubCountingProber struct {
-	name      string
-	pause     time.Duration
-	active    int32
-	maxActive int32
-}
-
-func (s *stubCountingProber) Name() string { return s.name }
-
-func (s *stubCountingProber) Kind() ProbeKind { return ProbeKindCredential }
-
-func (s *stubCountingProber) Match(candidate SecurityCandidate) bool {
-	return candidate.Service == s.name
-}
-
-func (s *stubCountingProber) Probe(_ context.Context, candidate SecurityCandidate, _ CredentialProbeOptions, creds []Credential) SecurityResult {
-	current := atomic.AddInt32(&s.active, 1)
-	for {
-		maxSeen := atomic.LoadInt32(&s.maxActive)
-		if current <= maxSeen {
-			break
-		}
-		if atomic.CompareAndSwapInt32(&s.maxActive, maxSeen, current) {
-			break
-		}
-	}
-	time.Sleep(s.pause)
-	atomic.AddInt32(&s.active, -1)
-
-	result := SecurityResult{
-		Target:      candidate.Target,
-		ResolvedIP:  candidate.ResolvedIP,
-		Port:        candidate.Port,
-		Service:     candidate.Service,
-		FindingType: FindingTypeCredentialValid,
-		Success:     len(creds) > 0,
-	}
-	if len(creds) > 0 {
-		result.Username = creds[0].Username
-		result.Password = creds[0].Password
-	}
-	return result
-}
-
-type coreStateProber struct {
-	name    string
-	service string
-	result  core.SecurityResult
-}
-
-func (s coreStateProber) Name() string { return s.name }
-
-func (s coreStateProber) Kind() core.ProbeKind { return core.ProbeKindCredential }
-
-func (s coreStateProber) Match(candidate core.SecurityCandidate) bool {
-	return candidate.Service == s.service
-}
-
-func (s coreStateProber) Probe(context.Context, core.SecurityCandidate, core.CredentialProbeOptions, []core.Credential) core.SecurityResult {
-	return s.result
-}
-
-func stubCoreEnrichmentRunner(fn func(context.Context, core.SecurityResult, CredentialProbeOptions) core.SecurityResult) func() {
-	old := runEnrichment
-	runEnrichment = fn
-	return func() { runEnrichment = old }
 }

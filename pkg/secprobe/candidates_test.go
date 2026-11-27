@@ -57,151 +57,71 @@ func TestBuildCandidatesIncludesDefaultRegisteredCatalogProtocols(t *testing.T) 
 	}
 }
 
-func TestBuildCandidatesDoesNotBroadenOracleBeyondDefaultPort(t *testing.T) {
+func TestBuildCandidatesDoesNotBroadenOracleAndSNMPBeyondDefaultPort(t *testing.T) {
 	res := &assetprobe.ScanResult{
 		Target:     "demo",
 		ResolvedIP: "127.0.0.1",
 		Ports: []assetprobe.PortResult{
 			{Port: 1522, Open: true, Service: "oracle"},
-		},
-	}
-
-	candidates := BuildCandidates(res, CredentialProbeOptions{})
-	if len(candidates) != 0 {
-		t.Fatalf("expected non-1521 oracle service to stay unsupported, got %#v", candidates)
-	}
-}
-
-func TestBuildCandidatesDoesNotBroadenSNMPBeyondDefaultPort(t *testing.T) {
-	res := &assetprobe.ScanResult{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Ports: []assetprobe.PortResult{
 			{Port: 162, Open: true, Service: "snmp"},
 		},
 	}
-
-	candidates := BuildCandidates(res, CredentialProbeOptions{})
-	if len(candidates) != 0 {
-		t.Fatalf("expected non-161 snmp service to stay unsupported, got %#v", candidates)
+	if got := BuildCandidates(res, CredentialProbeOptions{}); len(got) != 0 {
+		t.Fatalf("expected non-default oracle/snmp ports unsupported, got %#v", got)
 	}
 }
 
-func TestNormalizeServiceNameKeepsOracleBoundToDefaultPort(t *testing.T) {
+func TestNormalizeServiceNameRules(t *testing.T) {
 	if got := NormalizeServiceName("oracle", 1521); got != "oracle" {
 		t.Fatalf("expected oracle on 1521, got %q", got)
 	}
 	if got := NormalizeServiceName("oracle", 1522); got != "" {
-		t.Fatalf("expected oracle on 1522 to stay unsupported, got %q", got)
+		t.Fatalf("expected oracle on 1522 unsupported, got %q", got)
 	}
-}
-
-func TestNormalizeServiceNameKeepsSNMPBoundToDefaultPort(t *testing.T) {
 	if got := NormalizeServiceName("snmp", 161); got != "snmp" {
 		t.Fatalf("expected snmp on 161, got %q", got)
 	}
 	if got := NormalizeServiceName("snmp", 162); got != "" {
-		t.Fatalf("expected snmp on 162 to stay unsupported, got %q", got)
+		t.Fatalf("expected snmp on 162 unsupported, got %q", got)
 	}
-}
-
-func TestNormalizeServiceNameUsesKnownPortFallback(t *testing.T) {
-	got := NormalizeServiceName("", 5432)
-	if got != "postgresql" {
-		t.Fatalf("expected postgresql, got %q", got)
+	if got := NormalizeServiceName("", 5432); got != "postgresql" {
+		t.Fatalf("expected postgresql port fallback, got %q", got)
 	}
-}
-
-func TestNormalizeServiceNameSupportsWeakAuthAliases(t *testing.T) {
-	tests := []struct {
-		name    string
+	if got := NormalizeServiceName("ssh/tls", 0); got != "" {
+		t.Fatalf("expected ssh/tls without port unsupported, got %q", got)
+	}
+	for _, tc := range []struct {
 		service string
 		port    int
 		want    string
 	}{
-		{name: "postgres alias", service: "postgres", want: "postgresql"},
-		{name: "pgsql alias", service: "pgsql", want: "postgresql"},
-		{name: "mongo alias", service: "mongo", want: "mongodb"},
-		{name: "redis tls suffix", service: "redis/tls", want: "redis"},
-		{name: "redis ssl suffix", service: "redis/ssl", want: "redis"},
-		{name: "mongodb port fallback", port: 27017, want: "mongodb"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := NormalizeServiceName(tt.service, tt.port); got != tt.want {
-				t.Fatalf("NormalizeServiceName(%q, %d) = %q, want %q", tt.service, tt.port, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestNormalizeServiceNameSupportsGenericSSLSuffixCompatibility(t *testing.T) {
-	tests := []struct {
-		name    string
-		service string
-		want    string
-	}{
-		{name: "ssh ssl suffix", service: "ssh/ssl", want: "ssh"},
-		{name: "mysql ssl suffix", service: "mysql/ssl", want: "mysql"},
-		{name: "postgresql ssl suffix", service: "postgresql/ssl", want: "postgresql"},
-		{name: "postgres alias ssl suffix", service: "postgres/ssl", want: "postgresql"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := NormalizeServiceName(tt.service, 0); got != tt.want {
-				t.Fatalf("NormalizeServiceName(%q, 0) = %q, want %q", tt.service, got, tt.want)
-			}
-		})
+		{"postgres", 0, "postgresql"},
+		{"pgsql", 0, "postgresql"},
+		{"mongo", 0, "mongodb"},
+		{"redis/tls", 0, "redis"},
+		{"redis/ssl", 0, "redis"},
+		{"ssh/ssl", 0, "ssh"},
+		{"mysql/ssl", 0, "mysql"},
+		{"postgres/ssl", 0, "postgresql"},
+		{"", 27017, "mongodb"},
+	} {
+		if got := NormalizeServiceName(tc.service, tc.port); got != tc.want {
+			t.Fatalf("NormalizeServiceName(%q, %d) = %q, want %q", tc.service, tc.port, got, tc.want)
+		}
 	}
 }
 
-func TestNormalizeServiceNameDoesNotBroadenUnknownTLSAliases(t *testing.T) {
-	if got := NormalizeServiceName("ssh/tls", 0); got != "" {
-		t.Fatalf("expected ssh/tls without known port to stay unsupported, got %q", got)
-	}
-}
-
-func TestRegisterAndLookupProber(t *testing.T) {
+func TestRegisterAndLookupAtomicCredential(t *testing.T) {
 	r := NewRegistry()
-	r.Register(stubProber{name: "ssh"})
-	prober, ok := r.Lookup(SecurityCandidate{Service: "ssh", Port: 22})
-	if !ok {
-		t.Fatal("expected ssh prober")
-	}
-	if got := prober.Name(); got != "ssh" {
-		t.Fatalf("expected public prober name ssh, got %q", got)
+	r.RegisterAtomicCredential("ssh", stubAtomicCandidateAuthenticator(func(context.Context, strategy.Target, strategy.Credential) registrybridge.Attempt {
+		return registrybridge.Attempt{}
+	}))
+	if _, ok := r.lookupAtomicCredential(SecurityCandidate{Service: "ssh", Port: 22}); !ok {
+		t.Fatal("expected atomic ssh authenticator")
 	}
 }
 
-func TestBuildCandidatesUsesRegistryLookup(t *testing.T) {
-	res := &assetprobe.ScanResult{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Ports: []assetprobe.PortResult{
-			{Port: 22, Open: true, Service: "ssh"},
-		},
-	}
-
-	candidates := BuildCandidates(res, CredentialProbeOptions{})
-	if len(candidates) != 1 {
-		t.Fatalf("expected 1 candidate, got %d", len(candidates))
-	}
-
-	r := NewRegistry()
-	r.Register(stubProber{name: "ssh"})
-
-	prober, ok := r.Lookup(candidates[0], ProbeKindCredential)
-	if !ok {
-		t.Fatal("expected lookup to return public prober")
-	}
-	if got := prober.Name(); got != "ssh" {
-		t.Fatalf("expected public prober name ssh, got %q", got)
-	}
-}
-
-func TestBuildCandidatesFallsBackToExplicitProtocolOnCustomPortWithoutFingerprint(t *testing.T) {
+func TestBuildCandidatesUsesRegistryLookupAndExplicitProtocolFallback(t *testing.T) {
 	res := &assetprobe.ScanResult{
 		Target:     "demo",
 		ResolvedIP: "127.0.0.1",
@@ -210,93 +130,26 @@ func TestBuildCandidatesFallsBackToExplicitProtocolOnCustomPortWithoutFingerprin
 		},
 	}
 
-	candidates := BuildCandidates(res, CredentialProbeOptions{
-		Protocols: []string{"ssh"},
-	})
-	if len(candidates) != 1 {
-		t.Fatalf("expected explicit ssh candidate on custom port, got %#v", candidates)
+	candidates := BuildCandidates(res, CredentialProbeOptions{Protocols: []string{"ssh"}})
+	if len(candidates) != 1 || candidates[0].Service != "ssh" || candidates[0].Port != 10033 {
+		t.Fatalf("expected ssh candidate on 10033, got %#v", candidates)
 	}
-	if candidates[0].Service != "ssh" || candidates[0].Port != 10033 {
-		t.Fatalf("expected ssh candidate on 10033, got %#v", candidates[0])
-	}
-}
 
-func TestBuildCandidatesWithRegistryIncludesCatalogProtocolWhenProberRegistered(t *testing.T) {
-	res := &assetprobe.ScanResult{
+	r := NewRegistry()
+	r.RegisterAtomicCredential("smb", stubAtomicCandidateAuthenticator(func(context.Context, strategy.Target, strategy.Credential) registrybridge.Attempt {
+		return registrybridge.Attempt{Result: result.Attempt{Success: true, FindingType: result.FindingTypeCredentialValid}}
+	}))
+	resCifs := &assetprobe.ScanResult{
 		Target:     "demo",
 		ResolvedIP: "127.0.0.1",
 		Ports: []assetprobe.PortResult{
 			{Port: 445, Open: true, Service: "cifs"},
 		},
 	}
-
-	r := NewRegistry()
-	r.Register(stubProber{name: "smb"})
-
-	candidates := buildCandidatesWithRegistry(res, CredentialProbeOptions{}, r)
-	if len(candidates) != 1 {
-		t.Fatalf("expected smb candidate once registry supports it, got %#v", candidates)
+	cifsCandidates := buildCandidatesWithRegistry(resCifs, CredentialProbeOptions{}, r)
+	if len(cifsCandidates) != 1 || cifsCandidates[0].Service != "smb" {
+		t.Fatalf("expected canonical smb candidate, got %#v", cifsCandidates)
 	}
-	if candidates[0].Service != "smb" {
-		t.Fatalf("expected canonical smb candidate, got %#v", candidates[0])
-	}
-}
-
-func TestBuildCandidatesWithRegistryIncludesAtomicOnlyProtocol(t *testing.T) {
-	res := &assetprobe.ScanResult{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Ports: []assetprobe.PortResult{
-			{Port: 22, Open: true, Service: "ssh"},
-		},
-	}
-
-	r := NewRegistry()
-	r.RegisterAtomicCredential("ssh", stubAtomicCandidateAuthenticator(func(context.Context, strategy.Target, strategy.Credential) registrybridge.Attempt {
-		return registrybridge.Attempt{Result: result.Attempt{Success: true, FindingType: result.FindingTypeCredentialValid}}
-	}))
-
-	candidates := buildCandidatesWithRegistry(res, CredentialProbeOptions{}, r)
-	if len(candidates) != 1 {
-		t.Fatalf("expected atomic-only candidate, got %#v", candidates)
-	}
-	if candidates[0].Service != "ssh" {
-		t.Fatalf("expected atomic-only service, got %#v", candidates[0])
-	}
-}
-
-func TestBuildCandidatesWithRegistryIncludesBuiltinAtomicProtocolWithoutCoreFallback(t *testing.T) {
-	res := &assetprobe.ScanResult{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Ports: []assetprobe.PortResult{
-			{Port: 21, Open: true, Service: "ftp"},
-		},
-	}
-
-	r := NewRegistry()
-	r.RegisterAtomicCredential("ftp", stubAtomicCandidateAuthenticator(func(context.Context, strategy.Target, strategy.Credential) registrybridge.Attempt {
-		return registrybridge.Attempt{Result: result.Attempt{Success: true, FindingType: result.FindingTypeCredentialValid}}
-	}))
-
-	candidates := buildCandidatesWithRegistry(res, CredentialProbeOptions{}, r)
-	if len(candidates) != 1 || candidates[0].Service != "ftp" {
-		t.Fatalf("expected ftp candidate through provider-first support detection, got %#v", candidates)
-	}
-}
-
-type stubProber struct{ name string }
-
-func (s stubProber) Name() string { return s.name }
-
-func (s stubProber) Kind() ProbeKind { return ProbeKindCredential }
-
-func (s stubProber) Match(candidate SecurityCandidate) bool {
-	return candidate.Service == s.name
-}
-
-func (s stubProber) Probe(_ context.Context, _ SecurityCandidate, _ CredentialProbeOptions, _ []Credential) SecurityResult {
-	return SecurityResult{Service: s.name}
 }
 
 type stubAtomicCandidateAuthenticator func(context.Context, strategy.Target, strategy.Credential) registrybridge.Attempt

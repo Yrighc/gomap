@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -280,5 +281,49 @@ func newNeo4jTLSServer(t *testing.T, addr string, handler http.Handler) (*httpte
 
 	return srv, func() {
 		srv.Close()
+	}
+}
+
+func TestNeo4jAuthenticatorConcurrency(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if ok && user == "neo4j" && pass == "secret" {
+			_, _ = io.WriteString(w, `{"results":[{}],"errors":[]}`)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	auth := NewAuthenticator(nil)
+	target := neo4jTargetFromURL(t, srv.URL)
+	var wg sync.WaitGroup
+	errs := make(chan string, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			pass := "wrong"
+			if idx == 1 {
+				pass = "secret"
+			}
+			got := auth.AuthenticateOnce(ctx, target, strategy.Credential{Username: "neo4j", Password: pass})
+			if idx == 1 {
+				if !got.Result.Success {
+					errs <- "expected success: " + got.Result.Error
+				}
+				return
+			}
+			if got.Result.Success || got.Result.ErrorCode != result.ErrorCodeAuthentication {
+				errs <- "expected auth error, got: " + string(got.Result.ErrorCode)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatal(msg)
 	}
 }

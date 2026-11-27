@@ -147,13 +147,14 @@ func runWeakExample(scanner *assetprobe.Scanner) error {
 			EnableEnrichment:   true,
 		}),
 		secprobe.CredentialProbeOptions{
-			EnableUnauthorized: true,
-			EnableEnrichment:   true,
+			Concurrency:          10,
+			PerTargetConcurrency: 3,
+			EnableUnauthorized:   true,
+			EnableEnrichment:     true,
 		},
 	)
 
-	// v1.3 新增的 Stage / FailureReason / Capabilities 仅用于内部执行和测试，
-	// 对外仍通过 ToJSON 输出兼容结果结构，方便继续给外部平台集成。
+	// 输出包含新版结构化 Status 与 ErrorCode 字段，便于调用方直接区分 completed/matched/interrupted/canceled/skipped。
 	out, _ := security.ToJSON(true)
 
 	fmt.Println("== Weak Example ==")

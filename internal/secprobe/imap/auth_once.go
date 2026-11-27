@@ -6,11 +6,11 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
-	"strconv"
 	"strings"
-	"time"
 
+	"github.com/yrighc/gomap/internal/secprobe/netutil"
 	registrybridge "github.com/yrighc/gomap/pkg/secprobe/registry"
 	"github.com/yrighc/gomap/pkg/secprobe/result"
 	"github.com/yrighc/gomap/pkg/secprobe/strategy"
@@ -47,36 +47,34 @@ func (a Authenticator) AuthenticateOnce(ctx context.Context, target strategy.Tar
 }
 
 func authWithCredential(ctx context.Context, target strategy.Target, cred strategy.Credential) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	timeout := timeoutFromContext(ctx)
-	conn, err := dialIMAP(ctx, target, timeout)
+	conn, err := dialIMAP(ctx, target)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = conn.Close() }()
 
-	if timeout > 0 {
-		_ = conn.SetDeadline(time.Now().Add(timeout))
-	}
-
 	reader := bufio.NewReader(conn)
 	banner, err := reader.ReadString('\n')
 	if err != nil {
-		return err
+		return netutil.ContextError(ctx, err)
 	}
 	if !strings.HasPrefix(strings.TrimSpace(banner), "* OK") {
 		return fmt.Errorf("unexpected imap banner: %s", strings.TrimSpace(banner))
 	}
 
 	if _, err := fmt.Fprintf(conn, "a001 LOGIN %s %s\r\n", quoteIMAPString(cred.Username), quoteIMAPString(cred.Password)); err != nil {
-		return err
+		return netutil.ContextError(ctx, err)
 	}
 	loginResponse, err := readTaggedResponse(reader, "a001")
 	if err != nil {
-		return err
+		return netutil.ContextError(ctx, err)
 	}
 	if !taggedResponseOK(loginResponse, "a001") {
 		if responseRequiresTLS(loginResponse) {
@@ -85,27 +83,28 @@ func authWithCredential(ctx context.Context, target strategy.Target, cred strate
 		return fmt.Errorf("%w: %s", errIMAPAuthenticationFailed, strings.TrimSpace(loginResponse))
 	}
 
-	if _, err := fmt.Fprint(conn, "a002 LOGOUT\r\n"); err != nil {
-		return err
+	if ctx.Err() == nil {
+		if _, err := fmt.Fprint(conn, "a002 LOGOUT\r\n"); err != nil {
+			return netutil.ContextError(ctx, err)
+		}
+		_, _ = readTaggedResponse(reader, "a002")
 	}
-	_, _ = readTaggedResponse(reader, "a002")
 	return nil
 }
 
-func dialIMAP(ctx context.Context, target strategy.Target, timeout time.Duration) (net.Conn, error) {
-	addr := net.JoinHostPort(target.IP, strconv.Itoa(target.Port))
-	dialer := &net.Dialer{Timeout: timeout}
+func dialIMAP(ctx context.Context, target strategy.Target) (net.Conn, error) {
+	addr := netutil.TargetAddr(target)
 	if shouldUseTLS(target) {
-		serverName := target.Host
-		if serverName == "" {
-			serverName = target.IP
+		serverName := netutil.TargetHost(target)
+		if target.Host != "" {
+			serverName = target.Host
 		}
-		return tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{
+		return netutil.DialTLS(ctx, addr, &tls.Config{
 			ServerName:         serverName,
 			InsecureSkipVerify: true,
 		})
 	}
-	return dialer.DialContext(ctx, "tcp", addr)
+	return netutil.DialTCP(ctx, addr)
 }
 
 func shouldUseTLS(target strategy.Target) bool {
@@ -150,28 +149,21 @@ func classifyIMAPFailure(err error) result.ErrorCode {
 	if err == nil {
 		return ""
 	}
+	if code, ok := netutil.ClassifyContextError(err); ok {
+		return code
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return result.ErrorCodeConnection
+	}
 	text := strings.ToLower(err.Error())
 	switch {
-	case errors.Is(err, context.Canceled), strings.Contains(text, "context canceled"):
-		return result.ErrorCodeCanceled
-	case errors.Is(err, context.DeadlineExceeded), strings.Contains(text, "deadline exceeded"), strings.Contains(text, "timeout"), strings.Contains(text, "timed out"):
-		return result.ErrorCodeTimeout
 	case responseRequiresTLS(text):
 		return result.ErrorCodeInsufficientConfirmation
 	case errors.Is(err, errIMAPAuthenticationFailed), strings.Contains(text, "authenticationfailed"), strings.Contains(text, "auth"), strings.Contains(text, "invalid credentials"), strings.Contains(text, "login failed"), strings.Contains(text, "password"), strings.Contains(text, "username"):
 		return result.ErrorCodeAuthentication
-	case strings.Contains(text, "dial"), strings.Contains(text, "connect"), strings.Contains(text, "connection"), strings.Contains(text, "refused"), strings.Contains(text, "reset by peer"), strings.Contains(text, "no route"), strings.Contains(text, "tls"):
+	case strings.Contains(text, "dial"), strings.Contains(text, "connect"), strings.Contains(text, "connection"), strings.Contains(text, "refused"), strings.Contains(text, "reset by peer"), strings.Contains(text, "no route"), strings.Contains(text, "broken pipe"), strings.Contains(text, "eof"), strings.Contains(text, "tls"):
 		return result.ErrorCodeConnection
 	default:
 		return result.ErrorCodeInsufficientConfirmation
 	}
-}
-
-func timeoutFromContext(ctx context.Context) time.Duration {
-	if deadline, ok := ctx.Deadline(); ok {
-		if timeout := time.Until(deadline); timeout > 0 {
-			return timeout
-		}
-	}
-	return 0
 }

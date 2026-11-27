@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -275,4 +277,67 @@ func encodeSTOMPFrame(frame testSTOMPFrame) []byte {
 	buf.WriteString(frame.body)
 	buf.WriteByte(0)
 	return buf.Bytes()
+}
+
+func TestActiveMQAuthenticatorConcurrencyAndClassification(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				frame, rErr := readSTOMPFrame(bufio.NewReader(conn))
+				if rErr != nil {
+					return
+				}
+				if frame.headers["passcode"] == "secret" {
+					_, _ = conn.Write(encodeSTOMPFrame(testSTOMPFrame{command: "CONNECTED", headers: map[string]string{"version": "1.2"}}))
+					return
+				}
+				_, _ = conn.Write(encodeSTOMPFrame(testSTOMPFrame{command: "ERROR", headers: map[string]string{"message": "Authentication failed"}}))
+			}(c)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	auth := NewAuthenticator(nil)
+	target := strategy.Target{Host: host, IP: host, Port: port, Protocol: "activemq"}
+
+	var wg sync.WaitGroup
+	errs := make(chan string, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			pass := "wrong"
+			if idx == 2 {
+				pass = "secret"
+			}
+			got := auth.AuthenticateOnce(ctx, target, strategy.Credential{Username: "admin", Password: pass})
+			if idx == 2 {
+				if !got.Result.Success {
+					errs <- "expected success: " + got.Result.Error
+				}
+				return
+			}
+			if got.Result.Success || got.Result.ErrorCode != result.ErrorCodeAuthentication {
+				errs <- "expected auth error, got: " + string(got.Result.ErrorCode)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatal(msg)
+	}
 }

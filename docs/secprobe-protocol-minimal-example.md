@@ -234,12 +234,12 @@ r.RegisterAtomicCredential("demoauth", demoauthprobe.NewAuthenticator(nil))
 r.RegisterAtomicUnauthorized("demoauth", demoauthprobe.NewUnauthorizedChecker(nil))
 ```
 
-这里推荐使用：
+这里只支持：
 
 - `RegisterAtomicCredential(...)`
 - `RegisterAtomicUnauthorized(...)`
 
-而不是优先写成 legacy `Registry.Register(...)`。
+旧整批 `Registry.Register(Prober)` 接口已移除。
 
 ## 7. 第六步：什么时候可以改用模板未授权
 

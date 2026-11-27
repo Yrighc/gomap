@@ -3,14 +3,15 @@ package secprobe
 import "time"
 
 type ScanRequest struct {
-	Target             string
-	ResolvedIP         string
-	Services           []ScanService
-	Timeout            time.Duration
-	Concurrency        int
-	StopOnSuccess      bool
-	EnableEnrichment   bool
-	EnableUnauthorized bool
+	Target               string
+	ResolvedIP           string
+	Services             []ScanService
+	Timeout              time.Duration
+	Concurrency          int
+	PerTargetConcurrency int
+	StopOnSuccess        bool
+	EnableEnrichment     bool
+	EnableUnauthorized   bool
 }
 
 type ScanService struct {

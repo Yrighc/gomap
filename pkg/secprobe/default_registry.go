@@ -50,24 +50,21 @@ func RegisterDefaultProbers(r *Registry) {
 	r.RegisterAtomicCredential("smtp", smtpprobe.NewAuthenticator(nil))
 	r.RegisterAtomicCredential("telnet", telnetprobe.NewAuthenticator(nil))
 	r.RegisterAtomicCredential("amqp", amqpprobe.NewAuthenticator(nil))
-
-	// Temporary builtin bridge until phase 5 cleanup.
 	r.RegisterAtomicCredential("oracle", oracledbprobe.NewAuthenticator(nil))
 	r.RegisterAtomicCredential("rdp", rdpprobe.NewAuthenticator(nil))
 	r.RegisterAtomicCredential("vnc", vncprobe.NewAuthenticator(nil))
 	r.RegisterAtomicCredential("smb", smbprobe.NewAuthenticator(nil))
 	r.RegisterAtomicCredential("snmp", snmpprobe.NewAuthenticator(nil))
 	r.RegisterAtomicCredential("mongodb", mongodbprobe.NewAuthenticator(nil))
+
 	r.RegisterAtomicUnauthorized("redis", redisprobe.NewUnauthorizedChecker(nil))
+	r.RegisterAtomicUnauthorized("mongodb", mongodbprobe.NewUnauthorizedChecker(nil))
+	r.RegisterAtomicUnauthorized("zookeeper", zookeeperprobe.NewUnauthorizedChecker(nil))
 	if templates, err := template.LoadBuiltinUnauthorized(); err == nil {
 		if tpl, ok := templates["memcached"]; ok {
 			r.RegisterAtomicUnauthorized("memcached", template.NewUnauthorizedChecker(tpl, nil))
 		}
 	}
-
-	r.registerCoreProber(mongodbprobe.NewUnauthorized())
-	r.registerCoreProber(zookeeperprobe.NewUnauthorized())
-	r.registerCoreProber(redisprobe.NewUnauthorized())
 }
 
 func DefaultRegistry() *Registry {

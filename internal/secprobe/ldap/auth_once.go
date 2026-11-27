@@ -7,10 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"strconv"
 	"strings"
-	"time"
 
+	"github.com/yrighc/gomap/internal/secprobe/netutil"
 	registrybridge "github.com/yrighc/gomap/pkg/secprobe/registry"
 	"github.com/yrighc/gomap/pkg/secprobe/result"
 	"github.com/yrighc/gomap/pkg/secprobe/strategy"
@@ -60,58 +59,43 @@ func (a Authenticator) AuthenticateOnce(ctx context.Context, target strategy.Tar
 }
 
 func authWithCredential(ctx context.Context, target strategy.Target, cred strategy.Credential) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	timeout := timeoutFromContext(ctx)
-	conn, err := dialLDAP(ctx, target, timeout)
+	conn, err := dialLDAP(ctx, target)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = conn.Close() }()
 
-	stopCancelWatcher := watchContextCancel(ctx, conn)
-	defer stopCancelWatcher()
-
-	if timeout > 0 {
-		_ = conn.SetDeadline(time.Now().Add(timeout))
-	}
-
 	if _, err := conn.Write(bindRequest(1, cred.Username, cred.Password)); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
+		return netutil.ContextError(ctx, err)
 	}
 
 	packet, err := readBERPacket(conn)
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
+		return netutil.ContextError(ctx, err)
 	}
 	return parseBindResponse(packet)
 }
 
-func dialLDAP(ctx context.Context, target strategy.Target, timeout time.Duration) (net.Conn, error) {
-	addr := net.JoinHostPort(target.IP, strconv.Itoa(target.Port))
-	dialer := &net.Dialer{Timeout: timeout}
+func dialLDAP(ctx context.Context, target strategy.Target) (net.Conn, error) {
+	addr := netutil.TargetAddr(target)
 	if shouldUseTLS(target) {
-		serverName := target.Host
-		if serverName == "" {
-			serverName = target.IP
+		serverName := netutil.TargetHost(target)
+		if target.Host != "" {
+			serverName = target.Host
 		}
-		return (&tls.Dialer{
-			NetDialer: dialer,
-			Config: &tls.Config{
-				ServerName:         serverName,
-				InsecureSkipVerify: true,
-			},
-		}).DialContext(ctx, "tcp", addr)
+		return netutil.DialTLS(ctx, addr, &tls.Config{
+			ServerName:         serverName,
+			InsecureSkipVerify: true,
+		})
 	}
-	return dialer.DialContext(ctx, "tcp", addr)
+	return netutil.DialTCP(ctx, addr)
 }
 
 func shouldUseTLS(target strategy.Target) bool {
@@ -122,13 +106,8 @@ func classifyLDAPFailure(err error) result.ErrorCode {
 	if err == nil {
 		return ""
 	}
-
-	text := strings.ToLower(err.Error())
-	switch {
-	case errors.Is(err, context.Canceled), strings.Contains(text, "context canceled"):
-		return result.ErrorCodeCanceled
-	case errors.Is(err, context.DeadlineExceeded), strings.Contains(text, "deadline exceeded"), strings.Contains(text, "timeout"), strings.Contains(text, "timed out"):
-		return result.ErrorCodeTimeout
+	if code, ok := netutil.ClassifyContextError(err); ok {
+		return code
 	}
 
 	var resultErr *ldapResultError
@@ -145,6 +124,7 @@ func classifyLDAPFailure(err error) result.ErrorCode {
 		}
 	}
 
+	text := strings.ToLower(err.Error())
 	switch {
 	case errors.Is(err, errLDAPAuthenticationFailed),
 		strings.Contains(text, "invalid credential"),
@@ -173,29 +153,6 @@ func classifyLDAPFailure(err error) result.ErrorCode {
 		return result.ErrorCodeConnection
 	default:
 		return result.ErrorCodeInsufficientConfirmation
-	}
-}
-
-func timeoutFromContext(ctx context.Context) time.Duration {
-	if deadline, ok := ctx.Deadline(); ok {
-		if timeout := time.Until(deadline); timeout > 0 {
-			return timeout
-		}
-	}
-	return 0
-}
-
-func watchContextCancel(ctx context.Context, conn net.Conn) func() {
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-done:
-		}
-	}()
-	return func() {
-		close(done)
 	}
 }
 

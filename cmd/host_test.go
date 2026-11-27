@@ -24,6 +24,8 @@ func TestMainFileSupportsHostCLI(t *testing.T) {
 	}{
 		{"root help", []string{"-h"}, "host   主机存活探测"},
 		{"host help", []string{"host", "-h"}, "用法: gomap host"},
+		{"weak help", []string{"weak", "-h"}, "-weak-per-target"},
+		{"port help", []string{"port", "-h"}, "-weak-per-target"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)

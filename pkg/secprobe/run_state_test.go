@@ -6,261 +6,139 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yrighc/gomap/internal/secprobe/core"
+	registrybridge "github.com/yrighc/gomap/pkg/secprobe/registry"
+	"github.com/yrighc/gomap/pkg/secprobe/result"
+	"github.com/yrighc/gomap/pkg/secprobe/strategy"
 )
 
-func TestRunWithRegistryMarksDisabledUnauthorizedAsProbeDisabled(t *testing.T) {
+func TestRunWithRegistryMarksDisabledUnauthorizedAsSkipped(t *testing.T) {
 	registry := NewRegistry()
-	registry.Register(&stubKindedProber{
-		name:    "redis-unauth",
-		kind:    ProbeKindUnauthorized,
-		service: "redis",
-	})
+	registry.RegisterAtomicUnauthorized("redis", stubAtomicUnauthorizedChecker(func(context.Context, strategy.Target) registrybridge.Attempt {
+		return registrybridge.Attempt{Result: result.Attempt{Success: true, FindingType: result.FindingTypeUnauthorizedAccess}}
+	}))
 
-	result := runWithRegistryInternal(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       6379,
-		Service:    "redis",
+	out := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
+		Target: "demo", ResolvedIP: "127.0.0.1", Port: 6379, Service: "redis",
 	}}, CredentialProbeOptions{})
 
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
+	if len(out.Results) != 1 || out.Meta.Skipped != 1 {
+		t.Fatalf("expected 1 skipped result, got %+v", out)
 	}
-	got := result.Results[0]
-	if got.Stage != core.StageMatched {
-		t.Fatalf("expected matched stage for disabled unauthorized candidate, got %+v", got)
-	}
-	if got.SkipReason != core.SkipReasonProbeDisabled {
-		t.Fatalf("expected probe-disabled skip reason, got %+v", got)
-	}
-	if got.ProbeKind != ProbeKindUnauthorized {
-		t.Fatalf("expected internal probe kind to stay unauthorized, got %+v", got)
-	}
-	if got.FindingType != FindingTypeUnauthorizedAccess {
-		t.Fatalf("expected internal finding type to stay unauthorized-access, got %+v", got)
+	got := out.Results[0]
+	if got.Status != StatusSkipped || got.Error != "unauthorized probe disabled" || got.ProbeKind != ProbeKindUnauthorized || got.FindingType != FindingTypeUnauthorizedAccess {
+		t.Fatalf("unexpected disabled unauthorized result: %+v", got)
 	}
 }
 
-func TestRunWithRegistryInternalMarksUnsupportedProtocol(t *testing.T) {
-	result := runWithRegistryInternal(context.Background(), NewRegistry(), []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       80,
-		Service:    "http",
+func TestRunWithRegistryMarksUnsupportedProtocolAndSecureAliasMismatchAsSkipped(t *testing.T) {
+	out := RunWithRegistry(context.Background(), NewRegistry(), []SecurityCandidate{{
+		Target: "demo", ResolvedIP: "127.0.0.1", Port: 80, Service: "http",
 	}}, CredentialProbeOptions{})
+	if len(out.Results) != 1 || out.Results[0].Status != StatusSkipped || out.Results[0].Error != "unsupported protocol" {
+		t.Fatalf("unexpected unsupported result: %+v", out)
+	}
 
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
-	}
-	got := result.Results[0]
-	if got.SkipReason != core.SkipReasonUnsupportedProtocol {
-		t.Fatalf("expected unsupported-protocol skip reason, got %+v", got)
-	}
-	if got.Stage != "" {
-		t.Fatalf("expected unsupported candidate to skip before matching, got %+v", got)
+	aliasOut := RunWithRegistry(context.Background(), DefaultRegistry(), []SecurityCandidate{{
+		Target: "mail.local", ResolvedIP: "127.0.0.1", Port: 143, Service: "imaps",
+	}}, CredentialProbeOptions{})
+	if len(aliasOut.Results) != 1 || aliasOut.Results[0].Status != StatusSkipped || aliasOut.Results[0].Error != "unsupported protocol" {
+		t.Fatalf("expected secure alias mismatch skipped, got %+v", aliasOut)
 	}
 }
 
-func TestRunWithRegistryInternalRejectsSecureAliasOnWrongPort(t *testing.T) {
-	result := runWithRegistryInternal(context.Background(), DefaultRegistry(), []SecurityCandidate{{
-		Target:     "mail.local",
-		ResolvedIP: "127.0.0.1",
-		Port:       143,
-		Service:    "imaps",
-	}}, CredentialProbeOptions{})
-
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
-	}
-	got := result.Results[0]
-	if got.SkipReason != core.SkipReasonUnsupportedProtocol {
-		t.Fatalf("expected unsupported-protocol skip reason for secure alias mismatch, got %+v", got)
-	}
-	if got.Error != "unsupported protocol" {
-		t.Fatalf("expected unsupported protocol error for secure alias mismatch, got %+v", got)
-	}
-}
-
-func TestRunWithRegistryMarksMissingCredentialsAsNoCredentials(t *testing.T) {
+func TestRunWithRegistryMarksMissingCredentialsAsInterruptedWithErrorCode(t *testing.T) {
 	registry := NewRegistry()
-	registry.Register(&stubKindedProber{
-		name:    "customsvc-credential",
-		kind:    ProbeKindCredential,
-		service: "customsvc",
-	})
+	registry.RegisterAtomicCredential("customsvc", stubAtomicAuthenticator(func(context.Context, strategy.Target, strategy.Credential) registrybridge.Attempt {
+		return registrybridge.Attempt{}
+	}))
 
-	result := runWithRegistryInternal(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       1234,
-		Service:    "customsvc",
+	out := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
+		Target: "demo", ResolvedIP: "127.0.0.1", Port: 1234, Service: "customsvc",
 	}}, CredentialProbeOptions{})
 
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
+	if out.Meta.Failed != 1 || out.Meta.Skipped != 0 || len(out.Results) != 1 {
+		t.Fatalf("expected missing credentials to fail, got %+v", out)
 	}
-	got := result.Results[0]
-	if got.Stage != core.StageMatched {
-		t.Fatalf("expected matched stage before credential load skip, got %+v", got)
-	}
-	if got.SkipReason != core.SkipReasonNoCredentials {
-		t.Fatalf("expected no-credentials skip reason, got %+v", got)
+	got := out.Results[0]
+	if got.Status != StatusInterrupted || got.ErrorCode != ErrorCodeCredentials || got.Error == "" {
+		t.Fatalf("expected StatusInterrupted + ErrorCodeCredentials, got %+v", got)
 	}
 }
 
-func TestRunWithRegistryMarksSuccessfulProbeAsConfirmed(t *testing.T) {
-	registry := NewRegistry()
-	registry.Register(&stubSuccessProber{name: "ssh"})
+func TestRunWithRegistryRejectsNegativePerTargetConcurrency(t *testing.T) {
+	out := RunWithRegistry(context.Background(), DefaultRegistry(), []SecurityCandidate{{
+		Target: "demo", ResolvedIP: "127.0.0.1", Port: 22, Service: "ssh",
+	}}, CredentialProbeOptions{PerTargetConcurrency: -1})
 
-	result := runWithRegistryInternal(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       22,
-		Service:    "ssh",
+	if out.Meta.Failed != 1 || out.Meta.Attempted != 0 || len(out.Results) != 1 {
+		t.Fatalf("expected configuration failure without attempt, got %+v", out)
+	}
+	got := out.Results[0]
+	if got.Status != StatusInterrupted || got.ErrorCode != ErrorCodeConfiguration {
+		t.Fatalf("expected StatusInterrupted + ErrorCodeConfiguration, got %+v", got)
+	}
+}
+
+func TestRunWithRegistryMarksMatchedCompletedAndInterruptedStates(t *testing.T) {
+	registry := NewRegistry()
+	registry.RegisterAtomicCredential("ssh", stubAtomicAuthenticator(func(_ context.Context, _ strategy.Target, cred strategy.Credential) registrybridge.Attempt {
+		switch cred.Password {
+		case "root":
+			return registrybridge.Attempt{Result: result.Attempt{Success: true, Username: cred.Username, Password: cred.Password, Evidence: "ok", FindingType: result.FindingTypeCredentialValid}}
+		case "wrong":
+			return registrybridge.Attempt{Result: result.Attempt{Error: "authentication failed", ErrorCode: result.ErrorCodeAuthentication}}
+		default:
+			return registrybridge.Attempt{Result: result.Attempt{Error: "connection reset", ErrorCode: result.ErrorCodeConnection}}
+		}
+	}))
+
+	matched := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
+		Target: "demo", ResolvedIP: "127.0.0.1", Port: 22, Service: "ssh",
 	}}, CredentialProbeOptions{
-		Timeout:     time.Second,
-		Credentials: []Credential{{Username: "root", Password: "root"}},
+		Timeout:       time.Second,
+		StopOnSuccess: true,
+		Credentials:   []Credential{{Username: "root", Password: "root"}},
 	})
+	if matched.Results[0].Status != StatusMatched || matched.Results[0].ErrorCode != "" || !matched.Results[0].Success {
+		t.Fatalf("expected matched status, got %+v", matched.Results[0])
+	}
 
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
-	}
-	got := result.Results[0]
-	if got.Stage != core.StageConfirmed {
-		t.Fatalf("expected confirmed stage, got %+v", got)
-	}
-	if got.SkipReason != "" {
-		t.Fatalf("expected no skip reason for confirmed result, got %+v", got)
-	}
-	if got.FailureReason != "" {
-		t.Fatalf("expected no failure reason for confirmed result, got %+v", got)
-	}
-}
-
-func TestRunWithRegistryMarksAttemptFailureWithReason(t *testing.T) {
-	registry := NewRegistry()
-	registry.Register(&stubKindedProber{
-		name:    "ssh-credential",
-		kind:    ProbeKindCredential,
-		service: "ssh",
-		result: SecurityResult{
-			Service:     "ssh",
-			ProbeKind:   ProbeKindCredential,
-			FindingType: FindingTypeCredentialValid,
-			Error:       "authentication failed",
-		},
-	})
-
-	result := runWithRegistryInternal(context.Background(), registry, []SecurityCandidate{{
-		Target:     "demo",
-		ResolvedIP: "127.0.0.1",
-		Port:       22,
-		Service:    "ssh",
+	completed := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
+		Target: "demo", ResolvedIP: "127.0.0.1", Port: 22, Service: "ssh",
 	}}, CredentialProbeOptions{
 		Timeout:     time.Second,
 		Credentials: []Credential{{Username: "root", Password: "wrong"}},
 	})
+	if completed.Results[0].Status != StatusCompleted || completed.Results[0].ErrorCode != "" || completed.Results[0].Success {
+		t.Fatalf("expected completed negative miss, got %+v", completed.Results[0])
+	}
 
-	if len(result.Results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(result.Results))
-	}
-	got := result.Results[0]
-	if got.Stage != core.StageAttempted {
-		t.Fatalf("expected attempted stage for failed probe, got %+v", got)
-	}
-	if got.FailureReason != core.FailureReasonAuthentication {
-		t.Fatalf("expected authentication failure reason, got %+v", got)
-	}
-	if got.SkipReason != "" {
-		t.Fatalf("expected no skip reason on attempted failure, got %+v", got)
-	}
-}
-
-func TestApplyEnrichmentMarksConfirmedResultAsEnrichedWhenDataAdded(t *testing.T) {
-	restore := stubEnrichmentRunner(func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-		result.Enrichment = map[string]any{"info_excerpt": "copied"}
-		return result
-	})
-	defer restore()
-
-	got := applyEnrichment(context.Background(), []core.SecurityResult{{
-		Service:       "redis",
-		ProbeKind:     ProbeKindUnauthorized,
-		FindingType:   FindingTypeUnauthorizedAccess,
-		Success:       true,
-		Stage:         core.StageConfirmed,
-		Capabilities:  []core.Capability{core.CapabilityReadable},
-		Risk:          core.RiskHigh,
-		FailureReason: core.FailureReasonAuthentication,
+	interrupted := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
+		Target: "demo", ResolvedIP: "127.0.0.1", Port: 22, Service: "ssh",
 	}}, CredentialProbeOptions{
-		EnableEnrichment: true,
+		Timeout:     time.Second,
+		Credentials: []Credential{{Username: "root", Password: "boom"}},
 	})
-
-	if len(got) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(got))
-	}
-	if got[0].Stage != core.StageEnriched {
-		t.Fatalf("expected enriched stage after enrichment data added, got %+v", got[0])
-	}
-	if got[0].Enrichment == nil {
-		t.Fatalf("expected enrichment payload, got %+v", got[0])
-	}
-	if got[0].Capabilities[0] != core.CapabilityReadable {
-		t.Fatalf("expected existing core state to survive enrichment, got %+v", got[0])
+	if interrupted.Results[0].Status != StatusInterrupted || interrupted.Results[0].ErrorCode != ErrorCodeConnection {
+		t.Fatalf("expected interrupted connection failure, got %+v", interrupted.Results[0])
 	}
 }
 
-func TestApplyEnrichmentKeepsPriorStageWhenEnrichmentDidNotChange(t *testing.T) {
-	restore := stubEnrichmentRunner(func(_ context.Context, result core.SecurityResult, _ CredentialProbeOptions) core.SecurityResult {
-		result.Stage = core.StageEnriched
-		return result
-	})
-	defer restore()
+func TestRunResultJSONUsesNewContractWithoutLegacyExecutionFields(t *testing.T) {
+	registry := NewRegistry()
+	registry.RegisterAtomicUnauthorized("redis", stubAtomicUnauthorizedChecker(func(context.Context, strategy.Target) registrybridge.Attempt {
+		return registrybridge.Attempt{Result: result.Attempt{
+			Success:     true,
+			Evidence:    "INFO returned redis_version",
+			FindingType: result.FindingTypeUnauthorizedAccess,
+		}}
+	}))
 
-	got := applyEnrichment(context.Background(), []core.SecurityResult{{
-		Service:     "redis",
-		ProbeKind:   ProbeKindUnauthorized,
-		FindingType: FindingTypeUnauthorizedAccess,
-		Success:     true,
-		Stage:       core.StageConfirmed,
-		Enrichment:  map[string]any{"info_excerpt": "same"},
-	}}, CredentialProbeOptions{
-		EnableEnrichment: true,
-	})
+	out := RunWithRegistry(context.Background(), registry, []SecurityCandidate{{
+		Target: "demo", ResolvedIP: "127.0.0.1", Port: 6379, Service: "redis",
+	}}, CredentialProbeOptions{EnableUnauthorized: true})
 
-	if len(got) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(got))
-	}
-	if got[0].Stage != core.StageConfirmed {
-		t.Fatalf("expected stage to stay confirmed when enrichment did not change, got %+v", got[0])
-	}
-	if got[0].Enrichment["info_excerpt"] != "same" {
-		t.Fatalf("expected enrichment payload to remain unchanged, got %+v", got[0])
-	}
-}
-
-func TestRunResultJSONOmitsInternalExecutionFieldsAfterEngineRefactor(t *testing.T) {
-	result := exportRunResult(core.RunResult{
-		Meta: core.SecurityMeta{Candidates: 1, Attempted: 1, Succeeded: 1},
-		Results: []core.SecurityResult{{
-			Target:        "demo",
-			ResolvedIP:    "127.0.0.1",
-			Port:          6379,
-			Service:       "redis",
-			ProbeKind:     core.ProbeKindUnauthorized,
-			FindingType:   core.FindingTypeUnauthorizedAccess,
-			Success:       true,
-			Evidence:      "INFO returned redis_version",
-			Stage:         core.StageEnriched,
-			SkipReason:    core.SkipReasonProbeDisabled,
-			FailureReason: core.FailureReasonAuthentication,
-			Capabilities:  []core.Capability{core.CapabilityReadable},
-			Risk:          core.RiskHigh,
-		}},
-	})
-
-	data, err := result.ToJSON(true)
+	data, err := out.ToJSON(true)
 	if err != nil {
 		t.Fatalf("ToJSON error = %v", err)
 	}
@@ -272,11 +150,18 @@ func TestRunResultJSONOmitsInternalExecutionFieldsAfterEngineRefactor(t *testing
 		t.Fatalf("json.Unmarshal error = %v", err)
 	}
 	if len(got.Results) != 1 {
-		t.Fatalf("expected 1 exported result, got %d", len(got.Results))
+		t.Fatalf("expected 1 result, got %d", len(got.Results))
+	}
+	row := got.Results[0]
+	if row["Status"] != string(StatusMatched) {
+		t.Fatalf("expected Status=%q in JSON, got %#v", StatusMatched, row["Status"])
+	}
+	if _, ok := row["ErrorCode"]; !ok {
+		t.Fatalf("expected ErrorCode field in JSON: %s", string(data))
 	}
 	for _, hidden := range []string{"Stage", "SkipReason", "FailureReason", "Capabilities", "Risk"} {
-		if _, exists := got.Results[0][hidden]; exists {
-			t.Fatalf("unexpected internal field %q in JSON: %s", hidden, string(data))
+		if _, exists := row[hidden]; exists {
+			t.Fatalf("unexpected legacy field %q in JSON: %s", hidden, string(data))
 		}
 	}
 }
