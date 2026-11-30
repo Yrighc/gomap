@@ -20,12 +20,26 @@ func TestMainFileSupportsHostCLI(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 		args []string
-		want string
+		want []string
 	}{
-		{"root help", []string{"-h"}, "host   主机存活探测"},
-		{"host help", []string{"host", "-h"}, "用法: gomap host"},
-		{"weak help", []string{"weak", "-h"}, "-weak-per-target"},
-		{"port help", []string{"port", "-h"}, "-weak-per-target"},
+		{"root help", []string{"-h"}, []string{"host   主机存活探测"}},
+		{"host help", []string{"host", "-h"}, []string{"用法: gomap host"}},
+		{"weak help", []string{"weak", "-h"}, []string{
+			"所有目标服务共享，不是单目标并发", "(default 10)",
+			"单目标服务（地址+端口+协议）", "仍受 -weak-concurrency 限制",
+			"-weak-per-target=0 表示按协议策略，并非不限并发；SSH 默认 1（串行）",
+			"实际并发同时受全局和单目标服务上限约束", "全局默认 10 不会让单个 SSH 目标并发 10",
+			"不是整个字典的总时限", "服务端限流或账号锁定", "逐次认证诊断到 stderr（诊断不含凭据）",
+			"gomap weak -ips 192.168.1.10 -ports 22 -timeout 5 -weak-per-target 3",
+		}},
+		{"port help", []string{"port", "-h"}, []string{
+			"所有目标服务共享，不是单目标并发", "(default 10)",
+			"单目标服务（地址+端口+协议）", "仍受 -weak-concurrency 限制",
+			"-weak-per-target=0 表示按协议策略，并非不限并发；SSH 默认 1（串行）",
+			"实际并发同时受全局和单目标服务上限约束", "全局默认 10 不会让单个 SSH 目标并发 10",
+			"仅启用 -weak 时", "不改变端口扫描的 -c/-concurrency", "服务端限流或账号锁定", "不含凭据的认证诊断到 stderr",
+			"gomap port -ips 192.168.1.10 -ports 22 -weak -timeout 5 -weak-per-target 3",
+		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -37,8 +51,10 @@ func TestMainFileSupportsHostCLI(t *testing.T) {
 			if err != nil {
 				t.Fatalf("go %s failed: %v\n%s", strings.Join(args, " "), err, out)
 			}
-			if !strings.Contains(string(out), tt.want) {
-				t.Fatalf("expected %q in single-file CLI output, got %s", tt.want, out)
+			for _, want := range tt.want {
+				if !strings.Contains(string(out), want) {
+					t.Errorf("expected %q in single-file CLI output, got %s", want, out)
+				}
 			}
 		})
 	}

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"io"
 	"time"
 
 	"github.com/yrighc/gomap/pkg/secprobe/result"
@@ -41,6 +42,10 @@ type CredentialProbeOptions struct {
 	Credentials          []Credential
 	EnableUnauthorized   bool
 	EnableEnrichment     bool
+	// DiagnosticWriter optionally receives credential-free authentication timings.
+	// Writes are serialized within a Run and synchronous; use a prompt writer.
+	// Nil disables diagnostics. The diagnostic text format is not a result API.
+	DiagnosticWriter io.Writer `json:"-"`
 }
 
 type SecurityResult struct {

@@ -85,6 +85,7 @@ func runWithRegistryInternal(ctx context.Context, registry *Registry, candidates
 		return out
 	}
 
+	diagnostics := newAuthenticationDiagnostics(opts.DiagnosticWriter)
 	jobs := make([]engine.Job, 0, len(candidates))
 	jobIndices := make([]int, 0, len(candidates))
 
@@ -121,9 +122,17 @@ func runWithRegistryInternal(ctx context.Context, registry *Registry, candidates
 			UnauthorizedChecker: checker,
 		}
 		if hasCredential && auth != nil {
+			var diagnosticAuth *diagnosticAuthenticator
+			if diagnostics != nil {
+				diagnosticAuth = diagnostics.wrap(len(jobs), plan.Target, auth)
+				job.Authenticator = diagnosticAuth
+			}
 			svc := candidate.Service
 			job.CredentialLoader = func() ([]strategy.Credential, error) {
 				creds, err := credentialsForCandidate(svc, opts)
+				if diagnosticAuth != nil {
+					diagnosticAuth.credentialsLoaded(len(creds), err == nil)
+				}
 				if err != nil {
 					return nil, err
 				}
@@ -141,6 +150,7 @@ func runWithRegistryInternal(ctx context.Context, registry *Registry, candidates
 			PerTargetConcurrency: opts.PerTargetConcurrency,
 			DefaultTimeout:       opts.Timeout,
 		}, jobs)
+		diagnostics.report(engineOuts)
 
 		for j, engOut := range engineOuts {
 			idx := jobIndices[j]

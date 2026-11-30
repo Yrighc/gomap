@@ -324,27 +324,34 @@ func runWeak(args []string) {
 	fs.Usage = func() {
 		fmt.Println("用法: gomap weak [options]")
 		fmt.Println()
+		fmt.Println("说明:")
+		fmt.Println("  -weak-concurrency 是所有目标服务共享的全局上限，不代表单目标并发")
+		fmt.Println("  -weak-per-target=0 表示按协议策略，并非不限并发；SSH 默认 1（串行）")
+		fmt.Println("  实际并发同时受全局和单目标服务上限约束；全局默认 10 不会让单个 SSH 目标并发 10")
+		fmt.Println("  提高凭据并发可能触发服务端限流或账号锁定；-timeout 不是整个字典的总时限")
+		fmt.Println()
 		fmt.Println("选项:")
 		fs.PrintDefaults()
 		fmt.Println()
 		fmt.Println("示例:")
 		fmt.Println("  gomap weak -target example.com -ports 21,22,3306,5432,6379")
 		fmt.Println("  gomap weak -ips 192.168.1.10,192.168.1.0/30,example.com -ports 21,22,3306")
+		fmt.Println("  gomap weak -ips 192.168.1.10 -ports 22 -timeout 5 -weak-per-target 3")
 	}
 
 	target := fs.String("target", "", "[必选，和 -ips 二选一] 单个扫描目标 IP 或域名")
 	ips := fs.String("ips", "", "[必选，和 -target 二选一] 多个目标用逗号分隔，支持 IP/域名/CIDR")
 	ports := fs.String("ports", "21,22,23,3306,5432,6379", "[可选] 端口表达式，例如 21,22,3306")
 	protocols := fs.String("protocols", "", "[可选] 仅探测指定协议，逗号分隔")
-	timeout := fs.Int("timeout", 1, "[可选] 资产发现与 secprobe 单次操作超时秒数")
-	weakConcurrency := fs.Int("weak-concurrency", 10, "[可选] secprobe 全局在途操作并发数")
-	weakPerTarget := fs.Int("weak-per-target", 0, "[可选] secprobe 单目标服务凭据并发数（0=按协议策略）")
+	timeout := fs.Int("timeout", 1, "[可选] 资产发现与 secprobe 单次操作超时秒数，不是整个字典的总时限")
+	weakConcurrency := fs.Int("weak-concurrency", 10, "[可选] 弱口令全局并发上限（所有目标服务共享，不是单目标并发）")
+	weakPerTarget := fs.Int("weak-per-target", 0, "[可选] 单目标服务（地址+端口+协议）凭据并发上限（0=按协议策略，SSH 默认 1；仍受 -weak-concurrency 限制）")
 	inlineCreds := fs.String("up", "", "[可选] 内联凭证，格式 'admin : admin,root : root'")
 	credFile := fs.String("upf", "", "[可选] 凭证文件，一行一个 'admin : admin'")
 	stopOnSuccess := fs.Bool("stop-on-success", true, "[可选] 单目标命中后停止继续尝试")
 	enableUnauthorized := fs.Bool("enable-unauth", false, "[可选] 启用未授权访问探测")
 	enableEnrichment := fs.Bool("enable-enrichment", false, "[可选] 为命中结果追加补充信息")
-	verbose := fs.Bool("v", false, "[可选] 控制台实时打印日志（同时保留 logs 文件）")
+	verbose := fs.Bool("v", false, "[可选] 输出日志与逐次认证诊断到 stderr（诊断不含凭据）")
 	jsonLines := fs.Bool("jl", false, "[可选] 最终结果按单行 JSON 输出（JSONL）")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -401,11 +408,19 @@ func runWeak(args []string) {
 		exitWeak(1)
 	}
 
+	var discoveryStarted time.Time
+	if *verbose {
+		fmt.Fprintln(os.Stderr, "[secprobe] event=phase_start phase=discovery")
+		discoveryStarted = time.Now()
+	}
 	batchRes, err := scanner.ScanTargets(ctx, targets, assetprobe.ScanCommonOptions{
 		PortSpec: *ports,
 		Protocol: assetprobe.ProtocolTCP,
 		Timeout:  discoveryTimeout,
 	})
+	if *verbose {
+		fmt.Fprintf(os.Stderr, "[secprobe] event=phase_end phase=discovery duration_ms=%.3f\n", float64(time.Since(discoveryStarted))/float64(time.Millisecond))
+	}
 	if err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(os.Stderr, "batch scan finished with error: %v\n", err)
 		if batchRes == nil {
@@ -431,6 +446,9 @@ func runWeak(args []string) {
 		EnableUnauthorized:   *enableUnauthorized,
 		EnableEnrichment:     *enableEnrichment,
 	}
+	if *verbose {
+		secprobeOpts.DiagnosticWriter = os.Stderr
+	}
 
 	candidates := make([]secprobe.SecurityCandidate, 0)
 	for _, item := range batchRes.Results {
@@ -445,8 +463,14 @@ func runWeak(args []string) {
 		candidates = append(candidates, secprobe.BuildCandidates(item.Result, secprobeOpts)...)
 	}
 
+	var securityStarted time.Time
+	if *verbose {
+		fmt.Fprintln(os.Stderr, "[secprobe] event=phase_start phase=security")
+		securityStarted = time.Now()
+	}
 	result := runWeakProbe(ctx, candidates, secprobeOpts)
 	if *verbose {
+		fmt.Fprintf(os.Stderr, "[secprobe] event=phase_end phase=security duration_ms=%.3f\n", float64(time.Since(securityStarted))/float64(time.Millisecond))
 		printVerboseWeakFindings(os.Stderr, result.Results)
 		printVerboseWeakSummary(os.Stderr, result.Meta)
 	}
@@ -472,6 +496,10 @@ func runPort(args []string) {
 		fmt.Println("  使用 -Pn 可跳过 HostDiscovery，行为与 Nmap -Pn 一致，直接对目标执行端口扫描")
 		fmt.Println("  若 HostDiscovery 未获取到任何存活信号，则该目标会被跳过，不再执行完整端口扫描")
 		fmt.Println("  使用 -nf 跳过 TCP 服务识别，仅返回端口发现结果；可与 -Pn 组合")
+		fmt.Println("  仅启用 -weak 时：-weak-concurrency 是所有目标服务共享的全局上限，不代表单目标并发")
+		fmt.Println("  -weak-per-target=0 表示按协议策略，并非不限并发；SSH 默认 1（串行）")
+		fmt.Println("  实际并发同时受全局和单目标服务上限约束；全局默认 10 不会让单个 SSH 目标并发 10")
+		fmt.Println("  弱口令并发参数不改变端口扫描的 -c/-concurrency；提高凭据并发可能触发服务端限流或账号锁定")
 		fmt.Println()
 		fmt.Println("选项:")
 		fs.PrintDefaults()
@@ -482,6 +510,7 @@ func runPort(args []string) {
 		fmt.Println("  gomap port -target example.com -ports 1-65535 -Pn")
 		fmt.Println("  gomap port -target example.com -ports 1-65535 -Pn -nf")
 		fmt.Println("  gomap port -target example.com -ports 80,443,1-1024 -c 200 -rate 3000")
+		fmt.Println("  gomap port -ips 192.168.1.10 -ports 22 -weak -timeout 5 -weak-per-target 3")
 	}
 	target := fs.String("target", "", "[必选，和 -ips 二选一] 单个扫描目标 IP 或域名")
 	ips := fs.String("ips", "", "[必选，和 -target 二选一] 多个目标用逗号分隔，支持 IP/域名/CIDR")
@@ -500,12 +529,12 @@ func runPort(args []string) {
 	honeypotOpenRatio := fs.Float64("honeypot-open-ratio", 0.85, "[可选] 疑似蜜罐判定开放占比阈值，范围 0~1")
 	enableCSV := fs.Bool("csv", false, "[可选] 将扫描结果写入 logs/port.csv")
 	csvMode := fs.String("csv-mode", "append", "[可选] CSV 写入模式: append|overwrite")
-	verbose := fs.Bool("v", false, "[可选] 控制台实时打印日志（同时保留 logs 文件）")
+	verbose := fs.Bool("v", false, "[可选] 控制台实时日志（保留 logs 文件）；配合 -weak 时追加不含凭据的认证诊断到 stderr")
 	jsonLines := fs.Bool("jl", false, "[可选] 最终结果按单行 JSON 输出（JSONL）")
 	enableWeak := fs.Bool("weak", false, "[可选] 在端口扫描后执行账号口令探测")
 	weakProtocols := fs.String("weak-protocols", "", "[可选] 限定 weak 探测协议，逗号分隔")
-	weakConcurrency := fs.Int("weak-concurrency", 10, "[可选] weak 全局在途操作并发数")
-	weakPerTarget := fs.Int("weak-per-target", 0, "[可选] weak 单目标服务凭据并发数（0=按协议策略）")
+	weakConcurrency := fs.Int("weak-concurrency", 10, "[可选，仅 -weak] 弱口令全局并发上限（所有目标服务共享，不是单目标并发）")
+	weakPerTarget := fs.Int("weak-per-target", 0, "[可选，仅 -weak] 单目标服务（地址+端口+协议）凭据并发上限（0=按协议策略，SSH 默认 1；仍受 -weak-concurrency 限制）")
 	weakStopOnSuccess := fs.Bool("weak-stop-on-success", true, "[可选] weak 命中后停止继续尝试")
 	weakEnableUnauthorized := fs.Bool("weak-enable-unauth", false, "[可选] 启用 weak 未授权访问探测")
 	weakEnableEnrichment := fs.Bool("weak-enable-enrichment", false, "[可选] 为 weak 命中结果追加补充信息")
@@ -669,8 +698,17 @@ func runPort(args []string) {
 				*weakEnableUnauthorized,
 				*weakEnableEnrichment,
 			)
+			var securityStarted time.Time
+			if *verbose {
+				weakOpts.DiagnosticWriter = os.Stderr
+				fmt.Fprintf(os.Stderr, "[secprobe] event=phase_start phase=security target=%q\n", res.Target)
+				securityStarted = time.Now()
+			}
 			// An already canceled Run reports canceled candidates without network I/O.
 			security = runPortWeakProbe(weakCtx, res, weakOpts)
+			if *verbose {
+				fmt.Fprintf(os.Stderr, "[secprobe] event=phase_end phase=security target=%q duration_ms=%.3f\n", res.Target, float64(time.Since(securityStarted))/float64(time.Millisecond))
+			}
 		}
 		output, _ := marshalPortOutput(res, security, !*jsonLines)
 		fmt.Println(string(output))
@@ -1034,15 +1072,8 @@ func printVerboseWeakFindings(w io.Writer, results []secprobe.SecurityResult) {
 			item.Service,
 			item.Port,
 		)
-		if item.Username != "" {
-			line += fmt.Sprintf(" 用户名=%s", item.Username)
-		}
-		if item.Password != "" {
-			line += fmt.Sprintf(" 密码=%s", item.Password)
-		}
-		if item.Evidence != "" {
-			line += fmt.Sprintf(" 证据=%s", item.Evidence)
-		}
+		// Keep verbose diagnostics shareable. Credentials/evidence remain only
+		// in the existing structured result, never in the stderr finding log.
 		fmt.Fprintln(w, line)
 	}
 }

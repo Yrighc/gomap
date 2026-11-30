@@ -1266,8 +1266,11 @@ func TestRunWeakVerboseLogsMatchedFindingsToStderr(t *testing.T) {
 	if !strings.Contains(stdout, `"Succeeded": 1`) {
 		t.Fatalf("expected stdout to include json result, got %s", stdout)
 	}
-	if !strings.Contains(stderr, "发现弱口令命中 target=demo resolved_ip=127.0.0.1 service=redis port=6379 用户名=default 密码=default") {
+	if !strings.Contains(stderr, "发现弱口令命中 target=demo resolved_ip=127.0.0.1 service=redis port=6379") {
 		t.Fatalf("expected stderr to include localized weak hit log, got %s", stderr)
+	}
+	if strings.Contains(stderr, "default") || strings.Contains(stderr, "用户名=") || strings.Contains(stderr, "密码=") {
+		t.Fatalf("verbose finding leaked credentials: %s", stderr)
 	}
 	if !strings.Contains(stderr, "弱口令探测完成：候选=1 已尝试=1 命中=1 失败=0 跳过=0") {
 		t.Fatalf("expected stderr to include weak summary line, got %s", stderr)

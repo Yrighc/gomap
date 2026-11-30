@@ -242,17 +242,17 @@ gomap weak -target example.com -ports 6379,27017,11211,2181 -enable-unauth -enab
 - `-ips`: 多目标输入，逗号分隔，支持 IP/域名/CIDR
 - `-ports`: 探测端口范围，默认 `21,22,23,3306,5432,6379`
 - `-protocols`: 限定 secprobe 协议，逗号分隔，例如 `ssh,redis,mssql,rdp,vnc,smb,smtp,amqp,oracle,snmp`
-- `-timeout`: 资产发现与 secprobe 单次操作超时秒数（同时作用于资产发现与弱口令单次探测）
-- `-weak-concurrency`: secprobe 全局在途操作并发数（默认 `10`）
-- `-weak-per-target`: secprobe 单目标服务凭据并发数（默认 `0` 表示按协议策略 `high=1 / medium=3 / low=10`，正数显式覆盖）
+- `-timeout`: 资产发现与 secprobe 单次操作超时秒数（`weak` 默认 `1`）；不是整个目标或整本字典的总时限，每次认证独立计时
+- `-weak-concurrency`: 弱口令全局并发上限（默认 `10`），所有目标服务共享，不代表每个目标可同时尝试 10 组凭据
+- `-weak-per-target`: 单目标服务（`地址+端口+协议`）凭据并发上限；默认 `0` 表示按协议策略 `high=1 / medium=3 / low=10`，不是不限并发。SSH 默认 `1`（串行）；正数显式覆盖，但仍受全局上限限制
 - `-up`: 内联凭证，格式 `admin : admin,root : root`
 - `-upf`: 凭证文件，一行一个 `username : password`
 - `-stop-on-success`: 单目标命中后停止继续尝试
 - `-enable-unauth`: 启用 `redis` / `mongodb` / `memcached` / `zookeeper` 未授权访问探测
 - `-enable-enrichment`: 对成功 finding 追加详情补采
-- `-v`: 同时输出控制台日志
+- `-v`: 输出控制台日志，并在 stderr 实时输出不含凭据的认证耗时、分类及候选级汇总
 
-说明：
+说明:
 - 默认仍只执行 credential 探测
 - 当前内置 `credential` 协议列表：`activemq, ftp, ssh, imap, kafka, ldap, pop3, mssql, mysql, postgresql, redis, elasticsearch, zabbix, neo4j, smtp, telnet, amqp, oracle, rdp, vnc, smb, snmp, mongodb`
 - `snmp` 第一版按 `v2c community` 接入，内置字典使用兼容现有解析器的 `: community` 行格式
@@ -262,6 +262,43 @@ gomap weak -target example.com -ports 6379,27017,11211,2181 -enable-unauth -enab
 - 输出结果直接包含结构化 `Status`（`completed` / `matched` / `interrupted` / `canceled` / `skipped`）与 `ErrorCode`（`authentication` / `connection` / `timeout` / `canceled` / `insufficient_confirmation` / `credentials` / `configuration`），已移除旧版整批 `Prober` 兼容路径与隐藏内部状态字段
 - 协议扩展约束、接入步骤与结果语义请参考 [docs/secprobe-protocol-extension-guide.md](docs/secprobe-protocol-extension-guide.md)
 - 三方库调用与原子 provider 迁移说明请参考 [docs/secprobe-third-party-migration-guide.md](docs/secprobe-third-party-migration-guide.md)
+
+#### 如何设置单目标 SSH 并发
+
+全局上限与单目标上限同时生效。例如，只扫描一个 SSH 服务时：
+
+| 参数 | 认证并发上限 |
+|---|---:|
+| 均不指定（全局默认 10，SSH 策略默认 1） | 1 |
+| `-weak-concurrency 10 -weak-per-target 3` | 3 |
+| `-weak-concurrency 2 -weak-per-target 3` | 2 |
+
+使用内置字典，将单目标 SSH 并发显式设为 3，并将单次操作预算设为 5 秒：
+
+```bash
+gomap weak -ips 192.168.1.10 -ports 22 -timeout 5 -weak-per-target 3
+```
+
+无需额外指定 `-protocols ssh` 或 `-upf`。上述并发是上限，不保证始终满载或三倍加速；服务端限流和账号锁定策略仍然生效。只对有授权的目标提高并发。
+
+`-timeout 5` 不表示整本字典 5 秒结束。普通密码拒绝会继续下一组，单次超时则中止该目标并返回 `interrupted/timeout`。最终 JSON 仍在整批返回后输出；使用 `-v` 可观察认证过程，不能仅凭没有最终结果认定超时或卡死。
+
+#### 认证耗时诊断
+
+```bash
+gomap weak -ips 192.168.1.10 -ports 22 -timeout 5 -weak-per-target 3 -v 2>ssh-diagnostic.log
+```
+
+stderr 中 `[secprobe]` 前缀的记录包括：
+- `phase_start/phase_end`：独立 `weak` 的资产发现与安全探测阶段耗时（不含 `go run` 编译时间）。
+- `credential_list`：该候选加载的去重后凭据数；不是结果中 `Meta.Attempted` 的目标服务数。
+- `auth_start/auth_end`：每次认证的编号、耗时 `duration_ms` 和返回分类 `class`。分类只输出固定值，不输出原始错误；`authentication` 表示明确拒绝，`unspecified/other` 表示未给出标准分类，不擅自认作密码错误。
+- `auth_summary`：候选最终状态、加载数、实际调用数 `started/finished`、实际调用重叠峰值 `peak`、各分类数量（如 `count_authentication`、`count_timeout`）、平均/最小/最大耗时。
+- `auth_wall_ms` 是该候选首次调用开始到最后一次调用结束的时间；`auth_total_ms` 是所有调用耗时之和，并发时可以大于墙钟时间。耗时包含认证器内部建连、握手、认证与资源回收，不含 engine 排队和诊断写入；不提供这些内部阶段的进一步拆分。
+
+`peak` 按每个候选的实际认证调用时间区间计算，不是配置上限或排队数；多个候选时不能把各候选峰值直接相加。诊断仅在启用时保留调用时间用于统计，并同步写入 stderr，会有少量观测开销。SDK 可通过可选的 `CredentialProbeOptions.DiagnosticWriter` 接收相同诊断，nil 时关闭；writer 应及时返回，写入错误不影响认证结果，诊断文本不是稳定的结果 API。
+
+`port -weak -v` 同样提供认证记录及安全阶段耗时；未启用 `-weak` 的端口扫描不受影响。诊断与 stderr 命中提示均不打印用户名、密码、证据或原始认证错误。**最终 JSON 仍保留原有命中凭据，请勿未经脱敏分享结果 JSON；排查时仅提供 `[secprobe]` 诊断行。**
 
 ### 5.4.1 secprobe 统一原子调度架构
 
@@ -290,6 +327,8 @@ gomap port -target example.com -ports 6379,27017,11211,2181 -weak -weak-enable-u
 说明：
 - `port -weak` 仅支持 `tcp`，不支持 `udp`
 - 输出保持最小包裹结构：`{"asset": ..., "security": ...}`
+- 弱口令并发规则与 `weak` 相同：全局默认 `10` 不代表单目标并发，SSH 默认 `1`；这些参数仅在启用 `-weak` 时生效，不改变端口扫描的 `-c` / `-concurrency`
+- 示例：`gomap port -ips 192.168.1.10 -ports 22 -weak -timeout 5 -weak-per-target 3`（显式设置单目标认证并发；`-timeout` 同时影响前置资产扫描）
 
 参数说明：
 - `-proto`: `tcp` 或 `udp`
@@ -307,8 +346,8 @@ gomap port -target example.com -ports 6379,27017,11211,2181 -weak -weak-enable-u
 - `-csv-mode`: CSV 写入模式，`append|overwrite`（默认 `append`）
 - `-weak`: `port` 模式下附加协议账号口令探测
 - `-weak-protocols`: `port` 模式下仅探测指定协议，逗号分隔
-- `-weak-concurrency`: `port` 模式下 secprobe 全局在途操作并发数
-- `-weak-per-target`: `port` 模式下 secprobe 单目标服务凭据并发数（0=按协议策略）
+- `-weak-concurrency`: 仅 `port -weak` 生效，弱口令全局并发上限（默认 `10`），所有目标服务共享，不是端口扫描并发
+- `-weak-per-target`: 仅 `port -weak` 生效，单目标服务（`地址+端口+协议`）凭据并发上限（默认 `0`=按协议策略，SSH 默认 `1`）；与全局上限共同限制实际并发
 - `-weak-stop-on-success`: `port` 模式下单目标命中后停止继续尝试
 - `-weak-enable-unauth`: `port -weak` 模式下启用未授权访问探测
 - `-weak-enable-enrichment`: `port -weak` 模式下对成功 finding 追加详情补采
