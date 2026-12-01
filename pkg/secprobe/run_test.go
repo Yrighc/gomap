@@ -161,11 +161,11 @@ func TestRunWithRegistryEnforcesGlobalAndPerTargetConcurrencyAndOverride(t *test
 	// mysql metadata lockout_risk=medium -> 默认目标额度 K=3
 	// ssh metadata lockout_risk=high -> 默认目标额度 K=1，显式 PerTargetConcurrency=3 可覆盖为 3
 	var (
-		mu             sync.Mutex
-		inFlightByKey  = map[string]int{}
-		maxByKey       = map[string]int{}
-		mysqlReached   atomic.Int32
-		sshOvReached   atomic.Int32
+		mu            sync.Mutex
+		inFlightByKey = map[string]int{}
+		maxByKey      = map[string]int{}
+		mysqlReached  atomic.Int32
+		sshOvReached  atomic.Int32
 	)
 	mysqlBarrier := make(chan struct{})
 	sshOvBarrier := make(chan struct{})

@@ -631,9 +631,11 @@ func TestEngineConcurrencyRacesHitVsAbortAndDrainsAllWorkers(t *testing.T) {
 				}),
 			},
 			{
-				Plan:          credPlan("10.0.0.3", 22, "ssh", 1, true, time.Second),
-				Credentials:   makeCreds(1),
-				Authenticator: stubAuthenticator(func(context.Context, strategy.Target, strategy.Credential) atomregistry.Attempt { return atomregistry.Attempt{} }),
+				Plan:        credPlan("10.0.0.3", 22, "ssh", 1, true, time.Second),
+				Credentials: makeCreds(1),
+				Authenticator: stubAuthenticator(func(context.Context, strategy.Target, strategy.Credential) atomregistry.Attempt {
+					return atomregistry.Attempt{}
+				}),
 			},
 		})
 
@@ -721,7 +723,9 @@ func TestEngineConfigurationAndCredentialErrors(t *testing.T) {
 	credOuts := Run(context.Background(), RunOptions{GlobalConcurrency: 2}, []Job{{
 		Plan:             credPlan("10.0.0.1", 22, "ssh", 1, true, time.Second),
 		CredentialLoader: func() ([]strategy.Credential, error) { return nil, credErr },
-		Authenticator:    stubAuthenticator(func(context.Context, strategy.Target, strategy.Credential) atomregistry.Attempt { return atomregistry.Attempt{} }),
+		Authenticator: stubAuthenticator(func(context.Context, strategy.Target, strategy.Credential) atomregistry.Attempt {
+			return atomregistry.Attempt{}
+		}),
 	}})
 	if credOuts[0].Status != result.StatusInterrupted || credOuts[0].ErrorCode != result.ErrorCodeCredentials || !errors.Is(credOuts[0].CredentialError, credErr) {
 		t.Fatalf("expected credentials error, got %+v", credOuts[0])

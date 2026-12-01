@@ -93,8 +93,8 @@ func pingWithAuth(ctx context.Context, target strategy.Target, cred strategy.Cre
 	}
 
 	var (
-		mu       sync.Mutex
-		tracked  *ioErrConn
+		mu      sync.Mutex
+		tracked *ioErrConn
 	)
 	cfg := gmysql.NewConfig()
 	cfg.User = cred.Username

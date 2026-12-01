@@ -21,12 +21,16 @@ type fakeRDPSession struct {
 	connect func(*fakeRDPSession) error
 }
 
-func (s *fakeRDPSession) OnClose(fn func())              { s.onClose = fn }
-func (s *fakeRDPSession) OnReady(fn func())              { s.onReady = fn }
-func (s *fakeRDPSession) OnError(fn func(error))         { s.onError = fn }
-func (s *fakeRDPSession) SetRequestedProtocol(uint32)    {}
-func (s *fakeRDPSession) Close() error                   { return nil }
-func (s *fakeRDPSession) emitClose()                     { if s.onClose != nil { s.onClose() } }
+func (s *fakeRDPSession) OnClose(fn func())           { s.onClose = fn }
+func (s *fakeRDPSession) OnReady(fn func())           { s.onReady = fn }
+func (s *fakeRDPSession) OnError(fn func(error))      { s.onError = fn }
+func (s *fakeRDPSession) SetRequestedProtocol(uint32) {}
+func (s *fakeRDPSession) Close() error                { return nil }
+func (s *fakeRDPSession) emitClose() {
+	if s.onClose != nil {
+		s.onClose()
+	}
+}
 func (s *fakeRDPSession) Connect() error {
 	if s.connect != nil {
 		return s.connect(s)
