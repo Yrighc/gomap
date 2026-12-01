@@ -86,7 +86,8 @@ type Options struct {
 	HoneypotOpenRatio float64
 	// ConsoleLog 控制日志是否同时输出到控制台。
 	ConsoleLog bool
-	// OnEvent 在扫描过程中实时接收开放端口/服务命中等事件。
+	// OnEvent 在扫描过程中同步接收开放端口/服务命中等事件。
+	// 回调应及时返回；扫描取消不会抢占调用方的回调代码。
 	OnEvent func(ScanEvent)
 	// ProbesFile 是自定义服务探针文件路径，留空时使用仓库内默认探针。
 	ProbesFile string

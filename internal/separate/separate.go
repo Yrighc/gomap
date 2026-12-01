@@ -3,11 +3,14 @@ package separate
 // 各种协议的单独解析函数
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"github.com/yrighc/gomap/config/common"
+	"github.com/yrighc/gomap/internal/connutil"
 	"io"
 	"net"
 	"strconv"
@@ -20,18 +23,29 @@ import (
 )
 
 func ParseHTTPS(ip string, port int) (string, string) {
-	subject, dns := getCertificate(ip, port, "")
+	return ParseHTTPSContext(context.Background(), ip, port)
+}
+
+func ParseHTTPSContext(ctx context.Context, ip string, port int) (string, string) {
+	subject, dns := getCertificate(ctx, ip, port, "")
 	return subject, dns
 }
 
 func ParseHTTPSWithServerName(ip string, port int, serverName string) (string, string) {
-	subject, dns := getCertificate(ip, port, serverName)
+	return ParseHTTPSWithServerNameContext(context.Background(), ip, port, serverName)
+}
+
+func ParseHTTPSWithServerNameContext(ctx context.Context, ip string, port int, serverName string) (string, string) {
+	subject, dns := getCertificate(ctx, ip, port, serverName)
 	return subject, dns
 }
 
 func ParseDNS(ip string, port int) string {
+	return ParseDNSContext(context.Background(), ip, port)
+}
 
-	if isDNS, respData, err := checkDNSTCPService(ip, port, "github.com", 1); err == nil {
+func ParseDNSContext(ctx context.Context, ip string, port int) string {
+	if isDNS, respData, err := checkDNSTCPService(ctx, ip, port, "github.com", 1); err == nil {
 		if isDNS {
 			str := fmt.Sprint(prettyFormatDNSResponse(respData))
 			return str
@@ -44,13 +58,17 @@ func ParseDNS(ip string, port int) string {
 }
 
 func ParseTelnet(ip string, port int) string {
+	return ParseTelnetContext(context.Background(), ip, port)
+}
 
+func ParseTelnetContext(ctx context.Context, ip string, port int) string {
 	address := net.JoinHostPort(ip, strconv.Itoa(port))
-	conn, err := net.DialTimeout("tcp", address, 3*time.Second)
+	conn, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", address)
 	if err != nil {
 		return ""
 	}
 	defer conn.Close()
+	defer connutil.CloseOnCancel(ctx, conn)()
 
 	// 使用一个 buffer 累积有效数据
 	var buffer bytes.Buffer
@@ -60,6 +78,9 @@ func ParseTelnet(ip string, port int) string {
 	conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
 
 	for {
+		if ctx.Err() != nil {
+			return ""
+		}
 		n, err := conn.Read(tempBuf)
 		if n > 0 {
 			cleaned := handleTelnetNegotiation(conn, tempBuf[:n])
@@ -102,7 +123,20 @@ func ParseTelnet(ip string, port int) string {
 }
 
 // 获取 HTTPS 服务的证书
-func getCertificate(ip string, port int, serverName string) (string, string) {
+// reportTLSHandshake 在应用读取前上报传输层证据，避免后续取消丢失已完成的握手。
+func reportTLSHandshake(certs []*x509.Certificate, onTLS func(string, string)) {
+	if onTLS == nil {
+		return
+	}
+	subject, dns := "", ""
+	if len(certs) > 0 {
+		subject = certs[0].Subject.String()
+		dns = strings.Join(certs[0].DNSNames, ",")
+	}
+	onTLS(subject, dns)
+}
+
+func getCertificate(ctx context.Context, ip string, port int, serverName string) (string, string) {
 	address := net.JoinHostPort(ip, strconv.Itoa(port))
 	cfg := &tls.Config{
 		InsecureSkipVerify: true,
@@ -110,15 +144,16 @@ func getCertificate(ip string, port int, serverName string) (string, string) {
 	if serverName != "" && net.ParseIP(serverName) == nil {
 		cfg.ServerName = serverName
 	}
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", address, cfg)
+	conn, err := (&tls.Dialer{NetDialer: &net.Dialer{Timeout: 3 * time.Second}, Config: cfg}).DialContext(ctx, "tcp", address)
 	if err != nil {
 		return "", ""
 	}
 	defer conn.Close()
+	defer connutil.CloseOnCancel(ctx, conn)()
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
 
 	// 获取服务器证书链
-	certs := conn.ConnectionState().PeerCertificates
+	certs := conn.(*tls.Conn).ConnectionState().PeerCertificates
 	if len(certs) > 0 {
 		cert := certs[0]
 		// 打印证书相关信息
@@ -188,16 +223,17 @@ func GetHTTPSBanner(ip string, port int) (string, error) {
 }
 
 // 核心检测函数
-func checkDNSTCPService(ip string, port int, domain string, qtype uint16) (bool, []byte, error) {
+func checkDNSTCPService(ctx context.Context, ip string, port int, domain string, qtype uint16) (bool, []byte, error) {
 
 	dialer := &net.Dialer{
 		Timeout: 3 * time.Second, // 设置连接超时
 	}
-	conn, err := dialer.Dial("tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
+	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
 	if err != nil {
 		return false, nil, fmt.Errorf("TCP连接失败: %v", err)
 	}
 	defer conn.Close()
+	defer connutil.CloseOnCancel(ctx, conn)()
 
 	conn.SetDeadline(time.Now().Add(3 * time.Second))
 
@@ -324,14 +360,19 @@ func handleTelnetNegotiation(conn net.Conn, data []byte) []byte {
 
 // PPTP 客户端模拟
 func SendPPTPRequest(ip string, port int) (string, error) {
+	return SendPPTPRequestContext(context.Background(), ip, port)
+}
+
+func SendPPTPRequestContext(ctx context.Context, ip string, port int) (string, error) {
 	address := net.JoinHostPort(ip, strconv.Itoa(port))
 
 	// 建立 TCP 连接
-	conn, err := net.DialTimeout("tcp", address, 3*time.Second)
+	conn, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", address)
 	if err != nil {
 		return "", fmt.Errorf("failed to connect to %s: %v", address, err)
 	}
 	defer conn.Close()
+	defer connutil.CloseOnCancel(ctx, conn)()
 
 	// 模拟 PPTP 握手请求
 	handshakeData := []byte{
@@ -541,17 +582,17 @@ func isRDPResponse(data []byte) bool {
 }
 
 // 先裸 TCP 握手，确认 RDP 后升级 TLS
-func detectRDPOverSSL(ip string, port int) (string, error) {
+func detectRDPOverSSL(ctx context.Context, ip string, port int, onTLS func(string, string)) (string, error) {
 	addr := net.JoinHostPort(ip, strconv.Itoa(port))
 	dialer := &net.Dialer{Timeout: 3 * time.Second}
 
-	conn, err := dialer.Dial("tcp", addr)
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return "", fmt.Errorf("TCP dial error: %w", err)
 	}
-	// 如果最后升级 TLS 出错，conn 需要手动关闭
-	// 这里先不defer，下面根据情况决定
-	// defer conn.Close()
+	// 本函数持有底层连接，成功、失败与取消路径均负责释放。
+	defer conn.Close()
+	defer connutil.CloseOnCancel(ctx, conn)()
 
 	// 1. 先发 RDP 协议的握手包（你抓包里拿到的）
 	rdpNegotiationRequest := []byte{
@@ -567,7 +608,6 @@ func detectRDPOverSSL(ip string, port int) (string, error) {
 
 	_, err = conn.Write(rdpNegotiationRequest)
 	if err != nil {
-		conn.Close()
 		return "", fmt.Errorf("write RDP negotiation error: %w", err)
 	}
 
@@ -575,13 +615,15 @@ func detectRDPOverSSL(ip string, port int) (string, error) {
 
 	n, err := conn.Read(resp)
 	if err != nil {
-		conn.Close()
 		return "", fmt.Errorf("read RDP negotiation response error: %w", err)
 	}
 
 	if !isRDPResponse(resp[:n]) {
-		conn.Close()
 		return "", errors.New("response does not match RDP pattern")
+	}
+
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 
 	// 2. 升级为 TLS 连接，继续用 utls 在同一个连接上握手
@@ -595,17 +637,20 @@ func detectRDPOverSSL(ip string, port int) (string, error) {
 	uconn.SetDeadline(time.Now().Add(3 * time.Second))
 	err = uconn.Handshake()
 	if err != nil {
-		uconn.Close()
 		return "", fmt.Errorf("TLS handshake error: %w", err)
 	}
 
-	// 3. TLS 握手成功后，你可以继续读写 TLS 层数据，或返回成功标志
+	reportTLSHandshake(uconn.ConnectionState().PeerCertificates, onTLS)
+	// 返回握手证据；底层连接由本函数释放。
 	return fmt.Sprintf("RDP over SSL detected, TLS handshake success, response prefix: %x", resp[:n]), nil
 }
 
 func RdpSSLParse(ip string, port int) string {
+	return RdpSSLParseContext(context.Background(), ip, port, nil)
+}
 
-	info, err := detectRDPOverSSL(ip, port)
+func RdpSSLParseContext(ctx context.Context, ip string, port int, onTLS func(string, string)) string {
+	info, err := detectRDPOverSSL(ctx, ip, port, onTLS)
 	if err != nil {
 		return ""
 	}
@@ -614,17 +659,22 @@ func RdpSSLParse(ip string, port int) string {
 }
 
 func ParseSMTPStartTLS(ip string, port int) string {
-	address := net.JoinHostPort(ip, strconv.Itoa(port))
-	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	return ParseSMTPStartTLSContext(context.Background(), ip, port, nil)
+}
 
-	conn, err := tls.DialWithDialer(dialer, "tcp", address, &tls.Config{
+func ParseSMTPStartTLSContext(ctx context.Context, ip string, port int, onTLS func(string, string)) string {
+	address := net.JoinHostPort(ip, strconv.Itoa(port))
+	dialer := &tls.Dialer{NetDialer: &net.Dialer{Timeout: 3 * time.Second}, Config: &tls.Config{
 		InsecureSkipVerify: true,
-	})
+	}}
+	conn, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
 		return ""
 	}
 	defer conn.Close()
+	defer connutil.CloseOnCancel(ctx, conn)()
 
+	reportTLSHandshake(conn.(*tls.Conn).ConnectionState().PeerCertificates, onTLS)
 	// 全局超时，防止阻塞
 	conn.SetDeadline(time.Now().Add(3 * time.Second))
 
@@ -639,7 +689,7 @@ func ParseSMTPStartTLS(ip string, port int) string {
 
 	// 读取 EHLO 的响应
 	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	for {
+	for ctx.Err() == nil {
 		n, err := conn.Read(tmp)
 		if n > 0 {
 			buf.Write(tmp[:n])
@@ -654,22 +704,27 @@ func ParseSMTPStartTLS(ip string, port int) string {
 }
 
 func ParseIMapStartTLS(ip string, port int) string {
-	address := net.JoinHostPort(ip, strconv.Itoa(port))
-	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	return ParseIMapStartTLSContext(context.Background(), ip, port, nil)
+}
 
-	conn, err := tls.DialWithDialer(dialer, "tcp", address, &tls.Config{
+func ParseIMapStartTLSContext(ctx context.Context, ip string, port int, onTLS func(string, string)) string {
+	address := net.JoinHostPort(ip, strconv.Itoa(port))
+	dialer := &tls.Dialer{NetDialer: &net.Dialer{Timeout: 3 * time.Second}, Config: &tls.Config{
 		InsecureSkipVerify: true,
-	})
+	}}
+	conn, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
 		return ""
 	}
 	defer conn.Close()
+	defer connutil.CloseOnCancel(ctx, conn)()
 
 	conn.SetDeadline(time.Now().Add(3 * time.Second))
 
 	var buf bytes.Buffer
 	tmp := make([]byte, 1024)
 
+	reportTLSHandshake(conn.(*tls.Conn).ConnectionState().PeerCertificates, onTLS)
 	// 直接发送 IMAP 命令，不读取初始 banner
 	_, err = conn.Write([]byte("a1 CAPABILITY\r\n"))
 	if err != nil {
@@ -677,7 +732,7 @@ func ParseIMapStartTLS(ip string, port int) string {
 	}
 
 	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	for {
+	for ctx.Err() == nil {
 		n, err := conn.Read(tmp)
 		if n > 0 {
 			buf.Write(tmp[:n])
@@ -691,30 +746,35 @@ func ParseIMapStartTLS(ip string, port int) string {
 }
 
 func ParsePop3StartTLS(ip string, port int) string {
-	address := net.JoinHostPort(ip, strconv.Itoa(port))
-	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	return ParsePop3StartTLSContext(context.Background(), ip, port, nil)
+}
 
-	conn, err := tls.DialWithDialer(dialer, "tcp", address, &tls.Config{
+func ParsePop3StartTLSContext(ctx context.Context, ip string, port int, onTLS func(string, string)) string {
+	address := net.JoinHostPort(ip, strconv.Itoa(port))
+	dialer := &tls.Dialer{NetDialer: &net.Dialer{Timeout: 3 * time.Second}, Config: &tls.Config{
 		InsecureSkipVerify: true,
-	})
+	}}
+	conn, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
 		return ""
 	}
 	defer conn.Close()
+	defer connutil.CloseOnCancel(ctx, conn)()
 
 	conn.SetDeadline(time.Now().Add(3 * time.Second))
 
 	var buf bytes.Buffer
 	tmp := make([]byte, 1024)
 
-	// 直接发送 IMAP 命令，不读取初始 banner
+	reportTLSHandshake(conn.(*tls.Conn).ConnectionState().PeerCertificates, onTLS)
+	// 保持既有 POP3 探针命令。
 	_, err = conn.Write([]byte("STLS\r\n\r\n"))
 	if err != nil {
 		return ""
 	}
 
 	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	for {
+	for ctx.Err() == nil {
 		n, err := conn.Read(tmp)
 		if n > 0 {
 			buf.Write(tmp[:n])

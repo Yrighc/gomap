@@ -3,8 +3,10 @@ package connect
 // 连接与服务识别模块
 import (
 	"bytes"
+	"context"
 	"github.com/yrighc/gomap/config/common"
 	"github.com/yrighc/gomap/internal/achieve"
+	"github.com/yrighc/gomap/internal/connutil"
 	"github.com/yrighc/gomap/internal/separate"
 	"net"
 	"strings"
@@ -15,6 +17,14 @@ import (
 )
 
 func CheckStartTLSUpgrade(conn net.Conn, protocol string) (bool, string) {
+	return CheckStartTLSUpgradeContext(context.Background(), conn, protocol)
+}
+
+func CheckStartTLSUpgradeContext(ctx context.Context, conn net.Conn, protocol string) (bool, string) {
+	defer connutil.CloseOnCancel(ctx, conn)()
+	if ctx.Err() != nil {
+		return false, ""
+	}
 	var cmd string
 
 	switch protocol {
@@ -36,6 +46,9 @@ func CheckStartTLSUpgrade(conn net.Conn, protocol string) (bool, string) {
 		return false, ""
 	}
 
+	if ctx.Err() != nil {
+		return false, ""
+	}
 	reply := make([]byte, 1024)
 	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	n, err := conn.Read(reply)
@@ -56,9 +69,19 @@ func CheckStartTLSUpgrade(conn net.Conn, protocol string) (bool, string) {
 
 // checkSpecialService 处理特定端口的服务识别逻辑
 func CheckSpecialService(ip string, port int, unweak bool) (banner, subject, dns, service, version string, weak common.UsePwd, ok bool) {
+	return CheckSpecialServiceContext(context.Background(), ip, port, unweak, nil)
+}
+
+func CheckSpecialServiceContext(ctx context.Context, ip string, port int, unweak bool, onTLS func(string, string)) (banner, subject, dns, service, version string, weak common.UsePwd, ok bool) {
 	weak = common.UsePwd{Username: "null", Password: "null"}
+	if ctx.Err() != nil {
+		return "", "", "", "", "", weak, false
+	}
 
 	var handle = func(svc, ver, b string) (string, string, string, string, string, common.UsePwd, bool) {
+		if ctx.Err() != nil {
+			return "", "", "", "", "", weak, false
+		}
 		if unweak {
 			if handler, exists := achieve.ServiceBlasts[svc]; exists {
 				weak = handler(ip, port, false)
@@ -69,15 +92,18 @@ func CheckSpecialService(ip string, port int, unweak bool) (banner, subject, dns
 
 	switch port {
 	case 53:
-		banner = separate.ParseDNS(ip, port)
+		banner = separate.ParseDNSContext(ctx, ip, port)
 		if banner != "" {
 			return handle("dns-tcp", "", banner)
 		}
 	case 23:
-		banner = separate.ParseTelnet(ip, port)
+		banner = separate.ParseTelnetContext(ctx, ip, port)
 		if banner != "" {
 			service = "telnet"
 			for _, rule := range common.NmapData.NullProbeMatchRules {
+				if ctx.Err() != nil {
+					return "", "", "", "", "", weak, false
+				}
 				if match, _ := rule.Regex.FindStringMatch(banner); match != nil {
 					return handle(rule.Name, rule.Service, banner)
 				}
@@ -85,30 +111,30 @@ func CheckSpecialService(ip string, port int, unweak bool) (banner, subject, dns
 			return handle("telnet", "", banner)
 		}
 	case 1723:
-		banner, _ = separate.SendPPTPRequest(ip, port)
+		banner, _ = separate.SendPPTPRequestContext(ctx, ip, port)
 		if banner != "" {
 			return handle("pptp", "MikroTik PPTP VPN", banner)
 		}
 	case 3389, 3388:
-		banner = separate.RdpSSLParse(ip, port)
+		banner = separate.RdpSSLParseContext(ctx, ip, port, onTLS)
 		if banner != "" {
 			return handle("rdp/ssl", "Microsoft RDP", banner)
 		}
 
 	case 587:
-		banner = separate.ParseSMTPStartTLS(ip, port)
+		banner = separate.ParseSMTPStartTLSContext(ctx, ip, port, onTLS)
 		if banner != "" {
 			service = "smtp/ssl"
 			return handle("smtp/ssl", "SMTP TLS", banner)
 		}
 	case 993:
-		banner = separate.ParseIMapStartTLS(ip, port)
+		banner = separate.ParseIMapStartTLSContext(ctx, ip, port, onTLS)
 		if banner != "" {
 			service = "imap/ssl"
 			return handle("imap/ssl", "IMAP TLS", banner)
 		}
 	case 995:
-		banner = separate.ParsePop3StartTLS(ip, port)
+		banner = separate.ParsePop3StartTLSContext(ctx, ip, port, onTLS)
 		if banner != "" {
 			service = "pop3/ssl"
 			return handle("pop3/ssl", "POP3 TLS", banner)
@@ -135,45 +161,50 @@ func GetProbeBytes(probeStr string) []byte {
 
 // readWithTimeout 从连接中读取数据（带超时），并对读取到的内容进行字符集转换
 func ReadWithTimeout(conn net.Conn, buf []byte, timeout time.Duration) string {
-	readCh := make(chan string, 1)
+	return ReadWithTimeoutContext(context.Background(), conn, buf, timeout)
+}
 
-	go func() {
-		conn.SetReadDeadline(time.Now().Add(timeout)) // 确保 conn 自身也设置超时
-
-		n, err := conn.Read(buf)
-		if err != nil || n == 0 {
-			readCh <- ""
-			return
-		}
-
-		decoder := charmap.ISO8859_1.NewDecoder()
-		reader := transform.NewReader(bytes.NewReader(buf[:n]), decoder)
-
-		// 用小缓冲读 transform.Reader（不用 ReadAll）
-		tmp := make([]byte, 1024)
-		var output bytes.Buffer
-		for {
-			sn, err := reader.Read(tmp)
-			if sn > 0 {
-				output.Write(tmp[:sn])
-			}
-			if err != nil {
-				break
-			}
-		}
-		readCh <- output.String()
-	}()
-
-	select {
-	case res := <-readCh:
-		return res
-	case <-time.After(timeout + 1*time.Second): // 稍微宽一点点，防 goroutine 漏读
+func ReadWithTimeoutContext(ctx context.Context, conn net.Conn, buf []byte, timeout time.Duration) string {
+	// 仅取消时关闭连接；正常返回后的连接仍由调用方持有。
+	defer connutil.CloseOnCancel(ctx, conn)()
+	if ctx.Err() != nil {
 		return ""
 	}
+	if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return ""
+	}
+	n, err := conn.Read(buf)
+	if err != nil || n == 0 {
+		return ""
+	}
+
+	decoder := charmap.ISO8859_1.NewDecoder()
+	reader := transform.NewReader(bytes.NewReader(buf[:n]), decoder)
+
+	// 用小缓冲读 transform.Reader（不用 ReadAll）
+	tmp := make([]byte, 1024)
+	var output bytes.Buffer
+	for {
+		sn, err := reader.Read(tmp)
+		if sn > 0 {
+			output.Write(tmp[:sn])
+		}
+		if err != nil {
+			break
+		}
+	}
+	return output.String()
 }
 
 func MatchRules(response string, rules []common.MatchRule, isSSL bool, unweak bool, ip string, port int) (string, string, common.UsePwd, bool) {
+	return MatchRulesContext(context.Background(), response, rules, isSSL, unweak, ip, port)
+}
+
+func MatchRulesContext(ctx context.Context, response string, rules []common.MatchRule, isSSL bool, unweak bool, ip string, port int) (string, string, common.UsePwd, bool) {
 	for _, r := range rules {
+		if ctx.Err() != nil {
+			return "", "", common.UsePwd{Username: "null", Password: "null"}, false
+		}
 		match, err := r.Regex.FindStringMatch(response)
 		if err != nil {
 			continue // 正则匹配出错，跳过

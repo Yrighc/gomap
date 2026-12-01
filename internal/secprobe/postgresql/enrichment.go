@@ -9,7 +9,10 @@ import (
 	"net/url"
 	"strconv"
 
+	pq "github.com/lib/pq"
+
 	"github.com/yrighc/gomap/internal/secprobe/core"
+	"github.com/yrighc/gomap/internal/secprobe/netutil"
 )
 
 func Enrich(ctx context.Context, result core.SecurityResult, opts core.CredentialProbeOptions) core.SecurityResult {
@@ -17,6 +20,13 @@ func Enrich(ctx context.Context, result core.SecurityResult, opts core.Credentia
 	if host == "" {
 		host = result.Target
 	}
+
+	queryCtx := ctx
+	cancel := func() {}
+	if opts.Timeout > 0 {
+		queryCtx, cancel = context.WithTimeout(ctx, opts.Timeout)
+	}
+	defer cancel()
 
 	connectTimeout := int(math.Ceil(opts.Timeout.Seconds()))
 	if connectTimeout < 1 {
@@ -35,23 +45,19 @@ func Enrich(ctx context.Context, result core.SecurityResult, opts core.Credentia
 		}.Encode(),
 	}).String()
 
-	db, err := sql.Open("postgres", dsn)
+	connector, err := pq.NewConnector(dsn)
 	if err != nil {
 		result.Enrichment = map[string]any{"error": err.Error()}
 		return result
 	}
+	// 复用认证路径的受控连接，覆盖 startup 以及查询期间的取消和亚秒级预算。
+	connector.Dialer(pqContextDialer{ctx: queryCtx})
+	db := sql.OpenDB(connector)
 	defer func() { _ = db.Close() }()
-
-	queryCtx := ctx
-	cancel := func() {}
-	if opts.Timeout > 0 {
-		queryCtx, cancel = context.WithTimeout(ctx, opts.Timeout)
-	}
-	defer cancel()
 
 	var response string
 	if err := db.QueryRowContext(queryCtx, "SELECT version();").Scan(&response); err != nil {
-		result.Enrichment = map[string]any{"error": err.Error()}
+		result.Enrichment = map[string]any{"error": netutil.ContextError(queryCtx, err).Error()}
 		return result
 	}
 

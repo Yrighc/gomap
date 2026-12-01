@@ -335,7 +335,7 @@ func TestDiscoverTCPPortReturnsTrueForListeningPort(t *testing.T) {
 	}()
 
 	addr := ln.Addr().(*net.TCPAddr)
-	if !discoverTCPPort("127.0.0.1", addr.Port, time.Second) {
+	if !discoverTCPPort(context.Background(), "127.0.0.1", addr.Port, time.Second) {
 		t.Fatal("expected listening port to be discovered as open")
 	}
 
@@ -538,6 +538,14 @@ func TestScanSkipsPortScanWhenHostDiscoveryReturnsNoSignal(t *testing.T) {
 }
 
 func TestScanTargetsKeepsOrderAndPerTargetErrors(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(server.Close)
+	// 解析失败由本地 fixture 提供，不能依赖外部 DNS。
+	originalLookup := lookupTargetIPs
+	lookupTargetIPs = func(_ context.Context, _, host string) ([]net.IP, error) {
+		return nil, &net.DNSError{Name: host, Err: "fixture lookup failed", IsNotFound: true}
+	}
+	t.Cleanup(func() { lookupTargetIPs = originalLookup })
 	scanner, err := NewScanner(Options{Timeout: 500 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
@@ -547,9 +555,10 @@ func TestScanTargetsKeepsOrderAndPerTargetErrors(t *testing.T) {
 		"127.0.0.1",
 		"invalid.invalid",
 	}, ScanCommonOptions{
-		PortSpec:      "1",
-		Protocol:      ProtocolTCP,
-		HostDiscovery: HostDiscoveryOptions{Disabled: true},
+		PortSpec:                  strconv.Itoa(server.Listener.Addr().(*net.TCPAddr).Port),
+		Protocol:                  ProtocolTCP,
+		DisableServiceFingerprint: true,
+		HostDiscovery:             HostDiscoveryOptions{Disabled: true},
 	})
 	if err != nil {
 		t.Fatalf("unexpected batch error: %v", err)
@@ -572,6 +581,14 @@ func TestScanTargetsKeepsOrderAndPerTargetErrors(t *testing.T) {
 }
 
 func TestScanTargetsReturnsResultsInInputOrder(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(server.Close)
+	// 保留域名与 IP 混合输入，域名仅解析到本地临时服务。
+	originalLookup := lookupTargetIPs
+	lookupTargetIPs = func(context.Context, string, string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("127.0.0.1")}, nil
+	}
+	t.Cleanup(func() { lookupTargetIPs = originalLookup })
 	scanner, err := NewScanner(Options{Timeout: 500 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
@@ -581,10 +598,11 @@ func TestScanTargetsReturnsResultsInInputOrder(t *testing.T) {
 		"example.com",
 		"127.0.0.1",
 	}, ScanCommonOptions{
-		PortSpec:        "1",
-		Protocol:        ProtocolTCP,
-		PortConcurrency: 4,
-		HostDiscovery:   HostDiscoveryOptions{Disabled: true},
+		PortSpec:                  strconv.Itoa(server.Listener.Addr().(*net.TCPAddr).Port),
+		Protocol:                  ProtocolTCP,
+		PortConcurrency:           4,
+		DisableServiceFingerprint: true,
+		HostDiscovery:             HostDiscoveryOptions{Disabled: true},
 	})
 	if err != nil {
 		t.Fatalf("unexpected batch error: %v", err)

@@ -9,6 +9,7 @@ import (
 	gredis "github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/maintnotifications"
 	"github.com/yrighc/gomap/internal/secprobe/core"
+	"github.com/yrighc/gomap/internal/secprobe/netutil"
 )
 
 const (
@@ -22,19 +23,6 @@ func Enrich(ctx context.Context, result core.SecurityResult, opts core.Credentia
 		host = result.Target
 	}
 
-	client := gredis.NewClient(&gredis.Options{
-		Addr:                     net.JoinHostPort(host, strconv.Itoa(result.Port)),
-		Username:                 result.Username,
-		Password:                 result.Password,
-		DialTimeout:              opts.Timeout,
-		ReadTimeout:              opts.Timeout,
-		WriteTimeout:             opts.Timeout,
-		MaxRetries:               -1,
-		PoolSize:                 1,
-		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
-	})
-	defer func() { _ = client.Close() }()
-
 	infoCtx := ctx
 	cancel := func() {}
 	if opts.Timeout > 0 {
@@ -42,9 +30,31 @@ func Enrich(ctx context.Context, result core.SecurityResult, opts core.Credentia
 	}
 	defer cancel()
 
+	client := gredis.NewClient(&gredis.Options{
+		Addr:                     net.JoinHostPort(host, strconv.Itoa(result.Port)),
+		Username:                 result.Username,
+		Password:                 result.Password,
+		DialTimeout:              opts.Timeout,
+		ReadTimeout:              opts.Timeout,
+		WriteTimeout:             opts.Timeout,
+		ContextTimeoutEnabled:    true,
+		MaxRetries:               -1,
+		PoolSize:                 1,
+		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
+		// 与认证路径一致：读写期间取消也必须关闭连接，而非只等驱动超时。
+		Dialer: func(dctx context.Context, _ string, addr string) (net.Conn, error) {
+			raw, err := (&net.Dialer{}).DialContext(dctx, "tcp", addr)
+			if err != nil {
+				return nil, netutil.ContextError(infoCtx, err)
+			}
+			return netutil.BindConn(infoCtx, raw), nil
+		},
+	})
+	defer func() { _ = client.Close() }()
+
 	info, err := client.Info(infoCtx, "server").Result()
 	if err != nil {
-		result.Enrichment = map[string]any{"error": err.Error()}
+		result.Enrichment = map[string]any{"error": netutil.ContextError(infoCtx, err).Error()}
 		return result
 	}
 

@@ -3,11 +3,13 @@ package tcpservices
 // TCP 服务探测
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"github.com/yrighc/gomap/config/common"
 	"github.com/yrighc/gomap/config/probes"
 	"github.com/yrighc/gomap/internal/connect"
+	"github.com/yrighc/gomap/internal/connutil"
 	"github.com/yrighc/gomap/internal/separate"
 	"io"
 	"io/ioutil"
@@ -29,6 +31,10 @@ func TLSReadWithProbe(ip string, targetHost string, port int, buf []byte, timeou
 // onTLS runs immediately after a successful handshake, before application I/O.
 // A subsequent read timeout must not erase the confirmed transport.
 func tlsReadWithProbe(ip string, targetHost string, port int, buf []byte, timeout time.Duration, compatibleTLS bool, probe []byte, onTLS func(string, string)) (string, error) {
+	return tlsReadWithProbeContext(context.Background(), ip, targetHost, port, buf, timeout, compatibleTLS, probe, onTLS)
+}
+
+func tlsReadWithProbeContext(ctx context.Context, ip string, targetHost string, port int, buf []byte, timeout time.Duration, compatibleTLS bool, probe []byte, onTLS func(string, string)) (string, error) {
 	var tlsConf *tls.Config
 	if !compatibleTLS {
 		tlsConf = &tls.Config{
@@ -54,12 +60,14 @@ func tlsReadWithProbe(ip string, targetHost string, port int, buf []byte, timeou
 		tlsConf.ServerName = targetHost
 	}
 
-	dialer := &net.Dialer{Timeout: timeout}
-	tlsConn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)), tlsConf)
+	dialer := &tls.Dialer{NetDialer: &net.Dialer{Timeout: timeout}, Config: tlsConf}
+	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
 	if err != nil {
 		return "", err
 	}
-	defer tlsConn.Close()
+	defer conn.Close()
+	defer connutil.CloseOnCancel(ctx, conn)()
+	tlsConn := conn.(*tls.Conn)
 	if onTLS != nil {
 		onTLS(tlsCertificateInfo(tlsConn))
 	}
@@ -103,6 +111,12 @@ func TcpPortServer(ip string, targetHost string, port int, buf []byte, conn net.
 // if application detection outlives their budget. The observer is synchronous
 // and must not block; it reports transport evidence, not an application match.
 func TcpPortServerWithTLSObserver(ip string, targetHost string, port int, buf []byte, conn net.Conn, unweak bool, onTLS func(string, string)) (string, string, string, string, string, common.UsePwd) {
+	return TcpPortServerWithTLSObserverContext(context.Background(), ip, targetHost, port, buf, conn, unweak, onTLS)
+}
+
+// TcpPortServerWithTLSObserverContext 将同一取消信号传递给所有独立探针连接。
+// 返回前所有探针已停止；传入连接的正常关闭仍由调用方负责。
+func TcpPortServerWithTLSObserverContext(ctx context.Context, ip string, targetHost string, port int, buf []byte, conn net.Conn, unweak bool, onTLS func(string, string)) (string, string, string, string, string, common.UsePwd) {
 	var banner, subject, dns, service, version string
 	tlsConfirmed := false
 	recordTLS := func(certSubject, certDNS string) {
@@ -116,6 +130,10 @@ func TcpPortServerWithTLSObserver(ip string, targetHost string, port int, buf []
 		Username: "null",
 		Password: "null",
 	}
+	if ctx.Err() != nil {
+		return banner, subject, dns, service, version, weak
+	}
+	defer connutil.CloseOnCancel(ctx, conn)()
 	timeout := 3 * time.Second
 	tlstimeout := 4 * time.Second
 	result := probes.QueryProbes(common.NmapData, port)
@@ -123,25 +141,36 @@ func TcpPortServerWithTLSObserver(ip string, targetHost string, port int, buf []
 	// 常见 Web 端口优先走一次快速协议确认。
 	// 这类端口往往不会主动回 banner，先等被动读取很容易白白消耗 2~3 秒，
 	// 直接发送原始 GET 请求更符合 Web 服务的真实交互方式，也能更稳定识别 80/443。
-	if banner, subject, dns, svc, ver, ok := detectPreferredWebServiceWithHost(ip, targetHost, port, timeout, buf, recordTLS); ok {
+	if banner, subject, dns, svc, ver, ok := detectPreferredWebServiceWithHost(ctx, ip, targetHost, port, timeout, buf, recordTLS); ok {
 		return banner, subject, dns, svc, ver, weak
 	}
 
 	conn.SetDeadline(time.Now().Add(timeout))
 	// 如果没有匹配规则，尝试读取数据并检查 NullProbeMatchRules
 	n, err := conn.Read(buf)
+	if ctx.Err() != nil {
+		return banner, subject, dns, service, version, weak
+	}
 	if err == nil {
 		banner = string(buf[:n])
 		// fmt.Println("detect 直接 banner", banner)
 		if banner != "" {
 			httpFallback, hasHTTPFallback := detectHTTPServiceByPrefix(banner, false)
 			for _, rule := range common.NmapData.NullProbeMatchRules {
+				if ctx.Err() != nil {
+					return banner, subject, dns, service, version, weak
+				}
 				if match, _ := rule.Regex.FindStringMatch(banner); match != nil {
 					service = rule.Name
 					version = rule.Service
-					if ok, response := connect.CheckStartTLSUpgrade(conn, service); ok {
+					if ok, response := connect.CheckStartTLSUpgradeContext(ctx, conn, service); ok {
 						service += "/ssl"
-						subject, dns = separate.ParseHTTPS(ip, port)
+						subject, dns = separate.ParseHTTPSContext(ctx, ip, port)
+						// 旧证书入口使用分号；observer 与 SDK 统一使用逗号分隔 SAN。
+						dns = strings.ReplaceAll(dns, ";", ",")
+						if subject != "" || dns != "" {
+							recordTLS(subject, dns)
+						}
 						return SanitizeBanner(banner) + "\n" + response, subject, dns, service, version, weak
 					}
 					return SanitizeBanner(banner), subject, dns, service, version, weak
@@ -154,7 +183,7 @@ func TcpPortServerWithTLSObserver(ip string, targetHost string, port int, buf []
 	}
 
 	// 检查特殊服务
-	if banner, subject, dns, svc, ver, weak, ok := connect.CheckSpecialService(ip, port, unweak); ok {
+	if banner, subject, dns, svc, ver, weak, ok := connect.CheckSpecialServiceContext(ctx, ip, port, unweak, recordTLS); ok {
 		return banner, subject, dns, svc, ver, weak
 	}
 
@@ -162,9 +191,9 @@ func TcpPortServerWithTLSObserver(ip string, targetHost string, port int, buf []
 	// using a port whitelist as an admission gate. A failed handshake falls
 	// through to the plaintext probes below, including GetRequest.
 	readTLS := func(probe []byte, wait time.Duration) string {
-		response, err := tlsReadWithProbe(ip, targetHost, port, buf, wait, false, probe, recordTLS)
-		if err != nil && (strings.Contains(err.Error(), "handshake failure") || strings.Contains(err.Error(), "protocol version")) {
-			response, _ = tlsReadWithProbe(ip, targetHost, port, buf, wait, true, probe, recordTLS)
+		response, err := tlsReadWithProbeContext(ctx, ip, targetHost, port, buf, wait, false, probe, recordTLS)
+		if ctx.Err() == nil && err != nil && (strings.Contains(err.Error(), "handshake failure") || strings.Contains(err.Error(), "protocol version")) {
+			response, _ = tlsReadWithProbeContext(ctx, ip, targetHost, port, buf, wait, true, probe, recordTLS)
 		}
 		return response
 	}
@@ -174,10 +203,10 @@ func TcpPortServerWithTLSObserver(ip string, targetHost string, port int, buf []
 			if response == "" {
 				return "", "", weak, false
 			}
-			if svc, ver, w, ok := connect.MatchRules(response, rules, true, unweak, ip, port); ok {
+			if svc, ver, w, ok := connect.MatchRulesContext(ctx, response, rules, true, unweak, ip, port); ok {
 				return svc, ver, w, true
 			}
-			if svc, ver, w, ok := connect.MatchRules(response, common.NmapData.NullProbeMatchRules, true, unweak, ip, port); ok {
+			if svc, ver, w, ok := connect.MatchRulesContext(ctx, response, common.NmapData.NullProbeMatchRules, true, unweak, ip, port); ok {
 				return svc, ver, w, true
 			}
 			svc, ok := detectHTTPServiceByPrefix(response, true)
@@ -186,6 +215,9 @@ func TcpPortServerWithTLSObserver(ip string, targetHost string, port int, buf []
 		// Keep decrypted evidence separate from any earlier plaintext banner.
 		banner = initialResponse
 		for _, probeRule := range result {
+			if ctx.Err() != nil {
+				break
+			}
 			if probeRule.Protocol != "TCP" {
 				continue
 			}
@@ -210,29 +242,20 @@ func TcpPortServerWithTLSObserver(ip string, targetHost string, port int, buf []
 
 	// 非 SSL 处理
 	for _, probeRule := range result {
+		if ctx.Err() != nil {
+			break
+		}
 		if probeRule.Protocol != "TCP" {
 			continue
 		}
 		probeBytes := connect.GetProbeBytes(probeRule.ProbeBytes)
-		tcpConn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, strconv.Itoa(port)), timeout)
-		if err != nil {
-			continue
-		}
-		defer tcpConn.Close()
-
-		tcpConn.SetWriteDeadline(time.Now().Add(timeout))
-		_, err = tcpConn.Write(probeBytes)
-		if err != nil {
-			continue
-		}
-		tcpConn.SetReadDeadline(time.Now().Add(timeout))
-		response := connect.ReadWithTimeout(tcpConn, buf, timeout)
+		response := tcpReadWithProbe(ctx, ip, port, buf, timeout, probeBytes)
 		if response != "" {
 			httpFallback, hasHTTPFallback := detectHTTPServiceByPrefix(response, false)
-			if svc, ver, w, ok := connect.MatchRules(response, probeRule.Msg, false, unweak, ip, port); ok {
+			if svc, ver, w, ok := connect.MatchRulesContext(ctx, response, probeRule.Msg, false, unweak, ip, port); ok {
 				return SanitizeBanner(response), subject, dns, svc, ver, w
 			}
-			if svc, ver, w, ok := connect.MatchRules(response, common.NmapData.NullProbeMatchRules, false, unweak, ip, port); ok {
+			if svc, ver, w, ok := connect.MatchRulesContext(ctx, response, common.NmapData.NullProbeMatchRules, false, unweak, ip, port); ok {
 				return SanitizeBanner(response), subject, dns, svc, ver, w
 			}
 			if hasHTTPFallback {
@@ -248,7 +271,7 @@ func TcpPortServerWithTLSObserver(ip string, targetHost string, port int, buf []
 		}
 	}
 	if isUnknownService(service) {
-		if banner, subject, dns, svc, ver, ok := detectWebServiceWithHost(ip, targetHost, port, timeout, buf, recordTLS); ok {
+		if banner, subject, dns, svc, ver, ok := detectWebServiceWithHost(ctx, ip, targetHost, port, timeout, buf, recordTLS); ok {
 			return banner, subject, dns, svc, ver, weak
 		}
 	}
@@ -258,6 +281,21 @@ func TcpPortServerWithTLSObserver(ip string, targetHost string, port int, buf []
 		return "", subject, dns, "unknown/ssl", "", weak
 	}
 	return banner, subject, dns, service, version, weak
+}
+
+// tcpReadWithProbe 让每次明文探针独立关闭连接，不把循环中的连接留到整轮识别结束。
+func tcpReadWithProbe(ctx context.Context, ip string, port int, buf []byte, timeout time.Duration, probe []byte) string {
+	conn, err := (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+	defer connutil.CloseOnCancel(ctx, conn)()
+	conn.SetWriteDeadline(time.Now().Add(timeout))
+	if _, err := conn.Write(probe); err != nil {
+		return ""
+	}
+	return connect.ReadWithTimeoutContext(ctx, conn, buf, timeout)
 }
 
 // detectHTTPServiceByPrefix 负责在规则精确匹配之前，先做协议级粗识别。
@@ -314,25 +352,25 @@ func shouldTryWebFallback(port int) bool {
 	}
 }
 
-func detectWebServiceWithHost(ip, targetHost string, port int, timeout time.Duration, buf []byte, onTLS func(string, string)) (string, string, string, string, string, bool) {
-	if !shouldTryWebFallback(port) {
+func detectWebServiceWithHost(ctx context.Context, ip, targetHost string, port int, timeout time.Duration, buf []byte, onTLS func(string, string)) (string, string, string, string, string, bool) {
+	if ctx.Err() != nil || !shouldTryWebFallback(port) {
 		return "", "", "", "", "", false
 	}
 
 	if preferTLSFirst(port) {
-		if banner, subject, dns, service, version := httpRequestFallback(ip, targetHost, port, timeout, buf, true, onTLS); service != "" {
+		if banner, subject, dns, service, version := httpRequestFallback(ctx, ip, targetHost, port, timeout, buf, true, onTLS); service != "" {
 			return banner, subject, dns, service, version, true
 		}
-		if banner, subject, dns, service, version := httpRequestFallback(ip, targetHost, port, timeout, buf, false, onTLS); service != "" {
+		if banner, subject, dns, service, version := httpRequestFallback(ctx, ip, targetHost, port, timeout, buf, false, onTLS); service != "" {
 			return banner, subject, dns, service, version, true
 		}
 		return "", "", "", "", "", false
 	}
 
-	if banner, subject, dns, service, version := httpRequestFallback(ip, targetHost, port, timeout, buf, false, onTLS); service != "" {
+	if banner, subject, dns, service, version := httpRequestFallback(ctx, ip, targetHost, port, timeout, buf, false, onTLS); service != "" {
 		return banner, subject, dns, service, version, true
 	}
-	if banner, subject, dns, service, version := httpRequestFallback(ip, targetHost, port, timeout, buf, true, onTLS); service != "" {
+	if banner, subject, dns, service, version := httpRequestFallback(ctx, ip, targetHost, port, timeout, buf, true, onTLS); service != "" {
 		return banner, subject, dns, service, version, true
 	}
 	return "", "", "", "", "", false
@@ -340,8 +378,8 @@ func detectWebServiceWithHost(ip, targetHost string, port int, timeout time.Dura
 
 // detectPreferredWebServiceWithHost 是常见 Web 端口的快速识别入口。
 // 与底部的未知服务回退不同，这里会在通用探针前优先执行，从而减少 443 等端口因为等待 banner 或遍历大量探针导致的超时。
-func detectPreferredWebServiceWithHost(ip, targetHost string, port int, timeout time.Duration, buf []byte, onTLS func(string, string)) (string, string, string, string, string, bool) {
-	return detectWebServiceWithHost(ip, targetHost, port, timeout, buf, onTLS)
+func detectPreferredWebServiceWithHost(ctx context.Context, ip, targetHost string, port int, timeout time.Duration, buf []byte, onTLS func(string, string)) (string, string, string, string, string, bool) {
+	return detectWebServiceWithHost(ctx, ip, targetHost, port, timeout, buf, onTLS)
 }
 
 func preferTLSFirst(port int) bool {
@@ -353,7 +391,7 @@ func preferTLSFirst(port int) bool {
 	}
 }
 
-func httpRequestFallback(ip, targetHost string, port int, timeout time.Duration, buf []byte, isTLS bool, onTLS func(string, string)) (string, string, string, string, string) {
+func httpRequestFallback(ctx context.Context, ip, targetHost string, port int, timeout time.Duration, buf []byte, isTLS bool, onTLS func(string, string)) (string, string, string, string, string) {
 	addr := net.JoinHostPort(ip, strconv.Itoa(port))
 	hostHeader := targetHost
 	if hostHeader == "" {
@@ -374,14 +412,15 @@ func httpRequestFallback(ip, targetHost string, port int, timeout time.Duration,
 		if targetHost != "" && net.ParseIP(targetHost) == nil {
 			cfg.ServerName = targetHost
 		}
-		conn, err = tls.DialWithDialer(&net.Dialer{Timeout: timeout}, "tcp", addr, cfg)
+		conn, err = (&tls.Dialer{NetDialer: &net.Dialer{Timeout: timeout}, Config: cfg}).DialContext(ctx, "tcp", addr)
 	} else {
-		conn, err = net.DialTimeout("tcp", addr, timeout)
+		conn, err = (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
 		return "", "", "", "", ""
 	}
 	defer conn.Close()
+	defer connutil.CloseOnCancel(ctx, conn)()
 	subject, dns := "", ""
 	if tlsConn, ok := conn.(*tls.Conn); ok {
 		subject, dns = tlsCertificateInfo(tlsConn)
@@ -396,7 +435,7 @@ func httpRequestFallback(ip, targetHost string, port int, timeout time.Duration,
 	}
 
 	conn.SetReadDeadline(time.Now().Add(timeout))
-	response := connect.ReadWithTimeout(conn, buf, timeout)
+	response := connect.ReadWithTimeoutContext(ctx, conn, buf, timeout)
 	if response == "" {
 		return "", "", "", "", ""
 	}
@@ -407,6 +446,9 @@ func httpRequestFallback(ip, targetHost string, port int, timeout time.Duration,
 	}
 
 	for _, rule := range common.AllHTTPRules {
+		if ctx.Err() != nil {
+			return "", "", "", "", ""
+		}
 		if rule.Regex == nil {
 			continue
 		}

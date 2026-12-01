@@ -36,6 +36,9 @@ var (
 	portLimiterByRate = make(map[int]*portRateLimiter)
 	lookupTargetIPs   = net.DefaultResolver.LookupIP
 	udpProbe          = updservices.UcpPortServer
+	tcpDialContext    = func(ctx context.Context, address string, timeout time.Duration) (net.Conn, error) {
+		return (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", address)
+	}
 )
 
 type Scanner struct {
@@ -128,6 +131,7 @@ func shouldEmitServiceMatch(service string) bool {
 //
 // 这里返回的 Ports 已经过滤，只包含 Open=true 的端口。
 // 关闭端口不会出现在结果中，但仍会参与总扫描量与蜜罐判定计算。
+// ctx 取消时停止拨号、关闭探针连接，并等待已启动的探测退出后返回 ctx.Err()。
 func (s *Scanner) Scan(ctx context.Context, req ScanRequest) (*ScanResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -263,8 +267,15 @@ func (s *Scanner) Scan(ctx context.Context, req ScanRequest) (*ScanResult, error
 // 1) 目标会先做去空、去重，并保持输入顺序用于最终结果输出
 // 2) 任务执行顺序会随机化，但返回结果仍按输入顺序组织
 // 3) 单目标失败不会影响其他目标，失败信息会写入对应 TargetScanResult.Error
+// 4) ctx 取消会停止整批探测并等待退出；即使返回部分结果，也必须检查顶层错误。
 func (s *Scanner) ScanTargets(ctx context.Context, targets []string, opts ScanCommonOptions) (*BatchScanResult, error) {
-	normalized := normalizeTargets(targets)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	normalized, err := normalizeDiscoveryTargets(ctx, targets, 0)
+	if err != nil {
+		return nil, err
+	}
 	if len(normalized) == 0 {
 		return nil, errors.New("targets is required")
 	}
@@ -626,9 +637,9 @@ func (s *Scanner) ScanDirectories(ctx context.Context, rawURL string, opts DirBr
 //
 // 端口扫描结果只保留端口资产字段，不再混入首页和目录爆破数据。
 // 当令牌耗尽时，端口仍会被标记为 open，但不会继续做深度识别。
-func discoverTCPPort(resolvedIP string, port int, timeout time.Duration) bool {
+func discoverTCPPort(ctx context.Context, resolvedIP string, port int, timeout time.Duration) bool {
 	address := net.JoinHostPort(resolvedIP, strconv.Itoa(port))
-	conn, err := net.DialTimeout("tcp", address, timeout)
+	conn, err := tcpDialContext(ctx, address, timeout)
 	if err != nil {
 		return false
 	}
@@ -637,6 +648,7 @@ func discoverTCPPort(resolvedIP string, port int, timeout time.Duration) bool {
 }
 
 func (s *Scanner) fingerprintTCPPort(
+	ctx context.Context,
 	targetHost string,
 	resolvedIP string,
 	port int,
@@ -648,13 +660,14 @@ func (s *Scanner) fingerprintTCPPort(
 		Service: "open",
 	}
 	address := net.JoinHostPort(resolvedIP, strconv.Itoa(port))
-	conn, err := net.DialTimeout("tcp", address, timeout)
+	conn, err := tcpDialContext(ctx, address, timeout)
 	if err != nil {
 		return result
 	}
 	defer conn.Close()
 
 	banner, subject, dns, serviceName, version, _ := detectTCPServiceWithBudget(
+		ctx,
 		resolvedIP,
 		targetHost,
 		port,
@@ -673,7 +686,7 @@ func (s *Scanner) fingerprintTCPPort(
 	if dns != "" {
 		result.DNSNames = splitAndCleanDNS(dns)
 	}
-	if shouldEmitServiceMatch(result.Service) {
+	if ctx.Err() == nil && shouldEmitServiceMatch(result.Service) {
 		s.emitEvent(ScanEvent{
 			Kind:       ScanEventServiceMatch,
 			Target:     targetHost,
@@ -761,7 +774,7 @@ func (s *Scanner) scanTCPDiscoveryStage(
 				if err := waitPortRateLimit(ctx, portLimiter); err != nil {
 					return
 				}
-				open := discoverTCPPort(resolvedIP, p, timeout)
+				open := discoverTCPPort(ctx, resolvedIP, p, timeout)
 				if open {
 					s.emitEvent(ScanEvent{
 						Kind:       ScanEventOpenPort,
@@ -832,7 +845,7 @@ func (s *Scanner) runTCPFingerprintStage(
 				default:
 				}
 				atomic.AddInt32(&fingerprintedCount, 1)
-				results <- s.fingerprintTCPPort(targetHost, resolvedIP, port, timeout)
+				results <- s.fingerprintTCPPort(ctx, targetHost, resolvedIP, port, timeout)
 			}
 		}()
 	}
@@ -856,6 +869,7 @@ func (s *Scanner) runTCPFingerprintStage(
 }
 
 func detectTCPServiceWithBudget(
+	ctx context.Context,
 	ip string,
 	targetHost string,
 	port int,
@@ -863,35 +877,18 @@ func detectTCPServiceWithBudget(
 	disableWeakPassword bool,
 	baseTimeout time.Duration,
 ) (banner, subject, dns, serviceName, version string, timedOut bool) {
-	// 将底层较慢的协议识别放到 goroutine 中执行，
-	// 外层通过 time.After 控制最大等待时间，避免单端口探测无限挂起。
+	// 预算约束实际探针，而不是只约束外层等待；同步返回确保没有遗留探测 goroutine。
 	type detectResult struct {
-		banner      string
 		subject     string
 		dns         string
 		serviceName string
-		version     string
 	}
 
-	// Publish immutable transport evidence as soon as a handshake succeeds.
-	// Application reads may exceed the budget, but that must not turn confirmed
-	// TLS into an unqualified unknown (or a service-table application guess).
-	var confirmedTLS atomic.Pointer[detectResult]
+	// 同步 observer 保留已完成的 TLS 握手证据，即使后续应用识别耗尽预算。
+	var confirmedTLS *detectResult
 	onTLS := func(subject, dns string) {
-		confirmedTLS.Store(&detectResult{subject: subject, dns: dns, serviceName: "unknown/ssl"})
+		confirmedTLS = &detectResult{subject: subject, dns: dns, serviceName: "unknown/ssl"}
 	}
-	resultCh := make(chan detectResult, 1)
-	go func() {
-		buf := make([]byte, 4096)
-		b, s, d, svc, ver, _ := tcpservices.TcpPortServerWithTLSObserver(ip, targetHost, port, buf, conn, disableWeakPassword, onTLS)
-		resultCh <- detectResult{
-			banner:      b,
-			subject:     s,
-			dns:         d,
-			serviceName: svc,
-			version:     ver,
-		}
-	}()
 
 	// 指纹识别超时预算比普通 TCP 建连更宽松，因为协议交互往往需要多轮读写。
 	// 同时设置一个最小值，避免 baseTimeout 过小时识别阶段几乎无法完成。
@@ -900,15 +897,17 @@ func detectTCPServiceWithBudget(
 		budget = 8 * time.Second
 	}
 
-	select {
-	case r := <-resultCh:
-		return r.banner, r.subject, r.dns, r.serviceName, r.version, false
-	case <-time.After(budget):
-		if r := confirmedTLS.Load(); r != nil {
+	probeCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	buf := make([]byte, 4096)
+	b, s, d, svc, ver, _ := tcpservices.TcpPortServerWithTLSObserverContext(probeCtx, ip, targetHost, port, buf, conn, disableWeakPassword, onTLS)
+	if probeCtx.Err() != nil {
+		if r := confirmedTLS; r != nil {
 			return "", r.subject, r.dns, r.serviceName, "", true
 		}
 		return "", "", "", "unknown", "", true
 	}
+	return b, s, d, svc, ver, false
 }
 
 func selectFingerprintPorts(discoveredOpen []int, maxFingerprintPorts int) []int {
@@ -1050,7 +1049,7 @@ func runBatchTCPDiscoveryStage(
 				if targetCtx == nil {
 					continue
 				}
-				open := discoverTCPPort(targetCtx.resolvedIP, job.port, timeout)
+				open := discoverTCPPort(ctx, targetCtx.resolvedIP, job.port, timeout)
 				if open {
 					s.emitEvent(ScanEvent{
 						Kind:       ScanEventOpenPort,
@@ -1126,7 +1125,7 @@ func runBatchTCPFingerprintStage(
 					return
 				default:
 				}
-				portResult := s.fingerprintTCPPort(job.targetCtx.target, job.targetCtx.resolvedIP, job.port, timeout)
+				portResult := s.fingerprintTCPPort(ctx, job.targetCtx.target, job.targetCtx.resolvedIP, job.port, timeout)
 				job.targetCtx.mu.Lock()
 				for idx := range job.targetCtx.collected {
 					if job.targetCtx.collected[idx].Port == job.port && job.targetCtx.collected[idx].Open {
